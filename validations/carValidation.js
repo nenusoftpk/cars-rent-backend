@@ -121,6 +121,8 @@ const carFields = {
   dailyRent: nonNegativeNumber("Daily rent"),
 
   hourlyRent: nonNegativeNumber("Hourly rent"),
+  perKmRent: nonNegativeNumber("Per KM rent"),       // ← ADD
+perMileRent: nonNegativeNumber("Per Mile rent"),
 
   registrationDocument: documentUrl("Registration document"),
 

@@ -64,6 +64,8 @@ const EDITABLE_FIELDS = [
   "seatingCapacity",
   "dailyRent",
   "hourlyRent",
+  "perKmRent",
+  "perMileRent",
   "registrationDocument",
   "insuranceDocument",
   "tokenTaxDocument",
@@ -86,6 +88,8 @@ const FIELD_ALIASES = {
   seats: "seatingCapacity",
   dailyRate: "dailyRent",
   hourlyRate: "hourlyRent",
+  perKmRate: "perKmRent",
+  perMileRate: "perMileRent",
   registrationDoc: "registrationDocument",
   insuranceDoc: "insuranceDocument",
   tokenExpiry: "tokenTaxExpiry",
@@ -230,6 +234,8 @@ const pickCarData = (body = {}) => {
     "seatingCapacity",
     "dailyRent",
     "hourlyRent",
+    "perKmRent",          // ← ADD
+    "perMileRent",
     "odometer",
     "nextServiceOdometer",
     "nextOilChangeOdometer",
@@ -396,12 +402,12 @@ const formatCar = (car, extra = {}) => {
 
     fuel: c.fuelType
       ? c.fuelType.charAt(0).toUpperCase() +
-        c.fuelType.slice(1)
+      c.fuelType.slice(1)
       : "Petrol",
 
     transmission: c.transmission
       ? c.transmission.charAt(0).toUpperCase() +
-        c.transmission.slice(1)
+      c.transmission.slice(1)
       : "Manual",
 
     seats: c.seatingCapacity || 0,
@@ -409,6 +415,8 @@ const formatCar = (car, extra = {}) => {
     dailyRate: toNumber(c.dailyRent),
 
     hourlyRate: toNumber(c.hourlyRent),
+    perKmRate: toNumber(c.perKmRent),     // ← ADD
+    perMileRate: toNumber(c.perMileRent), // ← ADD
 
     image: images[0] || "",
 
@@ -457,10 +465,10 @@ const calculateCarFinancials = async (
   const [payments, expenses] = await Promise.all([
     bookingIds.length
       ? Payment.find({
-          ...tenant,
-          bookingId: { $in: bookingIds },
-          status: "completed",
-        }).lean()
+        ...tenant,
+        bookingId: { $in: bookingIds },
+        status: "completed",
+      }).lean()
       : [],
 
     Expense.find({
@@ -630,9 +638,9 @@ export const listCars = wrap(async (req, res) => {
 
   const sort = SORT_FIELDS.includes(sortField)
     ? {
-        [sortField]:
-          sortDirection === "asc" ? 1 : -1,
-      }
+      [sortField]:
+        sortDirection === "asc" ? 1 : -1,
+    }
     : { createdAt: -1 };
 
   const [cars, total] = await Promise.all([
@@ -724,9 +732,9 @@ export const getCar = wrap(async (req, res) => {
 
     expenses: financialAllowed
       ? financials.expenses.map((expense) => ({
-          ...expense,
-          id: toId(expense._id),
-        }))
+        ...expense,
+        id: toId(expense._id),
+      }))
       : [],
 
     maintenance,

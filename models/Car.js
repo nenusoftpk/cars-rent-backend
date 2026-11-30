@@ -110,22 +110,35 @@ const carSchema = new Schema(
       min: 0,
       default: 0,
     },
+    // Add these inside carSchema
 
-images: {
-  type: [String],
-  default: [],
-  validate: {
-    validator: (value) =>
-      Array.isArray(value) &&
-      value.length <= 5 &&
-      value.every(
-        (url) =>
-          typeof url === "string" &&
-          url.length <= 2048
-      ),
-    message: "A car can have a maximum of 5 valid images.",
-  },
-},
+    perKmRent: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+
+    perMileRent: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
+
+    images: {
+      type: [String],
+      default: [],
+      validate: {
+        validator: (value) =>
+          Array.isArray(value) &&
+          value.length <= 5 &&
+          value.every(
+            (url) =>
+              typeof url === "string" &&
+              url.length <= 2048
+          ),
+        message: "A car can have a maximum of 5 valid images.",
+      },
+    },
 
     registrationDocument: {
       type: String,

@@ -27,6 +27,7 @@ import {
 // CONSTANTS
 // ======================================================
 
+
 const EDITABLE_FIELDS = [
   "customerCode",
   "name",
@@ -35,10 +36,14 @@ const EDITABLE_FIELDS = [
   "email",
   "gender",
   "type",
-  "address",
+
+  // Customer personal information
+  "fatherName",
+  "currentAddress",
+  "permanentAddress",
+
   "city",
   "cnic",
-  // photo, cnicFront, cnicBack, licenseImage REMOVED
   "licenseNumber",
   "licenseExpiry",
   "openingBalance",
@@ -46,9 +51,11 @@ const EDITABLE_FIELDS = [
   "status",
 ];
 
+
 const SEARCH_FIELDS = [
   "name",
   "phone",
+  "fatherName",
   "alternatePhone",
   "cnic",
   "customerCode",
@@ -246,6 +253,10 @@ const emptyGuarantor = () => ({
   enabled: false,
   name: "",
   mobile: "",
+  // NEW GUARANTOR FIELDS
+  fatherName: "",
+  currentAddress: "",
+  permanentAddress: "",
   photo: "",
   photoPublicId: "",
   cnicFront: "",
@@ -279,7 +290,10 @@ const readGuarantorInput = (req, index) => {
   const body = req.body || {};
   const files = req.files || {};
 
-  const enabled = parseFlag(body[`${prefix}Enabled`], `Guarantor ${index}`);
+  const enabled = parseFlag(
+    body[`${prefix}Enabled`],
+    `Guarantor ${index}`
+  );
 
   const name = hasOwn(body, `${prefix}Name`)
     ? String(body[`${prefix}Name`] ?? "").trim()
@@ -289,7 +303,21 @@ const readGuarantorInput = (req, index) => {
     ? String(body[`${prefix}Mobile`] ?? "").replace(/[\s-]/g, "")
     : undefined;
 
+  // NEW GUARANTOR FIELDS
+  const fatherName = hasOwn(body, `${prefix}FatherName`)
+    ? String(body[`${prefix}FatherName`] ?? "").trim()
+    : undefined;
+
+  const currentAddress = hasOwn(body, `${prefix}CurrentAddress`)
+    ? String(body[`${prefix}CurrentAddress`] ?? "").trim()
+    : undefined;
+
+  const permanentAddress = hasOwn(body, `${prefix}PermanentAddress`)
+    ? String(body[`${prefix}PermanentAddress`] ?? "").trim()
+    : undefined;
+
   const imageFiles = {};
+
   for (const { key, suffix } of GUARANTOR_IMAGE_FIELDS) {
     imageFiles[key] = files[`${prefix}${suffix}`]?.[0] || null;
   }
@@ -300,6 +328,12 @@ const readGuarantorInput = (req, index) => {
     enabled !== undefined ||
     name !== undefined ||
     mobile !== undefined ||
+
+    // NEW FIELDS
+    fatherName !== undefined ||
+    currentAddress !== undefined ||
+    permanentAddress !== undefined ||
+
     Object.values(imageFiles).some(Boolean) ||
     Boolean(thumbFile);
 
@@ -309,6 +343,12 @@ const readGuarantorInput = (req, index) => {
     enabled,
     name,
     mobile,
+
+    // NEW FIELDS
+    fatherName,
+    currentAddress,
+    permanentAddress,
+
     files: imageFiles,
     thumbFile,
     touched,
@@ -322,6 +362,7 @@ const hasGuarantorInput = (req) =>
 // Runs BEFORE any Cloudinary upload so bad requests cost nothing.
 const resolveGuarantor = (input, current) => {
   const label = `Guarantor ${input.index}`;
+
   const base = {
     key: input.key,
     index: input.index,
@@ -330,26 +371,58 @@ const resolveGuarantor = (input, current) => {
     current,
   };
 
-  if (!input.touched) return { ...base, enabled: Boolean(current.enabled) };
+  if (!input.touched) {
+    return { ...base, enabled: Boolean(current.enabled) };
+  }
 
   const enabled =
-    input.enabled !== undefined ? input.enabled : Boolean(current.enabled);
+    input.enabled !== undefined
+      ? input.enabled
+      : Boolean(current.enabled);
 
-  // Disabled → any submitted guarantor data is ignored; stored data is removed.
-  if (!enabled) return { ...base, enabled: false };
+  // Disabled → remove stored guarantor information.
+  if (!enabled) {
+    return { ...base, enabled: false };
+  }
 
   const name =
-    input.name !== undefined ? input.name : String(current.name || "").trim();
+    input.name !== undefined
+      ? input.name
+      : String(current.name || "").trim();
+
   const mobile =
     input.mobile !== undefined
       ? input.mobile
       : String(current.mobile || "").trim();
 
-  if (!name) throw fail(`${label}: full name is required.`, 400);
+  // NEW GUARANTOR FIELDS
+  const fatherName =
+    input.fatherName !== undefined
+      ? input.fatherName
+      : String(current.fatherName || "").trim();
+
+  const currentAddress =
+    input.currentAddress !== undefined
+      ? input.currentAddress
+      : String(current.currentAddress || "").trim();
+
+  const permanentAddress =
+    input.permanentAddress !== undefined
+      ? input.permanentAddress
+      : String(current.permanentAddress || "").trim();
+
+  if (!name) {
+    throw fail(`${label}: full name is required.`, 400);
+  }
+
   if (name.length < 2 || name.length > 120) {
     throw fail(`${label}: name must be between 2 and 120 characters.`, 400);
   }
-  if (!mobile) throw fail(`${label}: mobile number is required.`, 400);
+
+  if (!mobile) {
+    throw fail(`${label}: mobile number is required.`, 400);
+  }
+
   if (!PK_MOBILE_REGEX.test(mobile)) {
     throw fail(
       `${label}: enter a valid Pakistani mobile number, for example 03001234567.`,
@@ -357,13 +430,37 @@ const resolveGuarantor = (input, current) => {
     );
   }
 
+  // Validate optional fields
+  if (fatherName.length > 120) {
+    throw fail(`${label}: father name cannot exceed 120 characters.`, 400);
+  }
+
+  if (currentAddress.length > 500) {
+    throw fail(`${label}: current address cannot exceed 500 characters.`, 400);
+  }
+
+  if (permanentAddress.length > 500) {
+    throw fail(`${label}: permanent address cannot exceed 500 characters.`, 400);
+  }
+
+  // Existing required image validation
   for (const { key, label: imageLabel } of GUARANTOR_IMAGE_FIELDS) {
     if (!input.files[key] && !current[key]) {
       throw fail(`${label}: ${imageLabel} is required.`, 400);
     }
   }
 
-  return { ...base, enabled: true, name, mobile };
+  return {
+    ...base,
+    enabled: true,
+    name,
+    mobile,
+
+    // NEW FIELDS
+    fatherName,
+    currentAddress,
+    permanentAddress,
+  };
 };
 
 const planGuarantors = (req, existing) =>
@@ -394,6 +491,11 @@ const buildGuarantorDocument = async (
     enabled: true,
     name: plan.name,
     mobile: plan.mobile,
+
+    // NEW GUARANTOR FIELDS
+    fatherName: plan.fatherName,
+    currentAddress: plan.currentAddress,
+    permanentAddress: plan.permanentAddress,
   };
 
   // ---- Cloudinary images (photo / CNIC) ----
@@ -445,8 +547,15 @@ const formatGuarantor = (guarantor, { sensitive, documents }) => {
 
   const out = {
     enabled,
+
     name: enabled ? g.name || "" : "",
     mobile: enabled ? g.mobile || "" : "",
+
+    // NEW GUARANTOR FIELDS
+    fatherName: enabled ? g.fatherName || "" : "",
+    currentAddress: enabled ? g.currentAddress || "" : "",
+    permanentAddress: enabled ? g.permanentAddress || "" : "",
+
     locked: !sensitive,
   };
 

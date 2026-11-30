@@ -33,6 +33,26 @@ const guarantorSchema = new Schema(
         message: "Enter a valid Pakistani mobile number for the guarantor.",
       },
     },
+    fatherName: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: [120, "Father name cannot exceed 120 characters."],
+    },
+
+    currentAddress: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: [500, "Current address cannot exceed 500 characters."],
+    },
+
+    permanentAddress: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: [500, "Permanent address cannot exceed 500 characters."],
+    },
 
     photo: { type: String, trim: true, default: "" },
     photoPublicId: { type: String, default: "", select: false },
@@ -140,10 +160,25 @@ const customerSchema = new Schema(
       default: "",
     },
 
-    address: {
+    fatherName: {
       type: String,
       trim: true,
       default: "",
+      maxlength: [120, "Father name cannot exceed 120 characters."],
+    },
+
+    currentAddress: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: [500, "Current address cannot exceed 500 characters."],
+    },
+
+    permanentAddress: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: [500, "Permanent address cannot exceed 500 characters."],
     },
 
     city: {

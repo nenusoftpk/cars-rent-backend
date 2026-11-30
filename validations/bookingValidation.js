@@ -77,14 +77,30 @@ export const createBookingSchema = Joi.object({
 
   returnLocation: optionalText.max(300),
 
-  rentType: Joi.string()
-    .valid("daily", "hourly")
-    .default("daily")
-    .messages({
-      "any.only": "Please select daily or hourly rent.",
-    }),
+rentType: Joi.string()
+  .valid("daily", "hourly", "km", "miles")
+  .default("daily")
+  .messages({
+    "any.only": "Please select daily, hourly, km or miles.",
+  }),
 
-  discount: amount.default(0),
+// Required when rentType is km or miles
+rentalUnits: Joi.number()
+  .min(0.1)
+  .when("rentType", {
+    is: Joi.valid("km", "miles"),
+    then: Joi.required().messages({
+      "any.required": "Please enter the number of kilometers or miles.",
+      "number.min": "Distance must be greater than 0.",
+    }),
+    otherwise: Joi.optional(),
+  }),
+
+// Optional aliases (frontend can send any of these)
+units: Joi.number().min(0.1).optional(),
+distance: Joi.number().min(0.1).optional(),
+
+discount: amount.default(0),
 
   // Optional admin-only override, checked again in controller.
   driverPaymentAmount: amount,
@@ -120,11 +136,11 @@ export const updateBookingSchema = Joi.object({
 
   returnLocation: optionalText.max(300),
 
-  rentType: Joi.string()
-    .valid("daily", "hourly")
-    .messages({
-      "any.only": "Please select daily or hourly rent.",
-    }),
+rentType: Joi.string()
+  .valid("daily", "hourly", "km", "miles")
+  .messages({
+    "any.only": "Please select daily, hourly, km or miles.",
+  }),
 
   discount: amount,
 

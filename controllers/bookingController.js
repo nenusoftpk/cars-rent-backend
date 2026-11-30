@@ -110,10 +110,19 @@ const checkDates = (pickup, returned) => {
   return { start, end };
 };
 
-const getUnits = (start, end, type) => {
+const getUnits = (start, end, type, providedUnits = null) => {
+  // For distance-based bookings, use the units sent by frontend
+  if (type === "km" || type === "miles") {
+    const units = Number(providedUnits);
+    if (!Number.isFinite(units) || units <= 0) {
+      throw fail("Please enter a valid number of kilometers / miles.", 400);
+    }
+    return units;
+  }
+
+  // Time-based (daily / hourly)
   const duration = end.getTime() - start.getTime();
   const unit = type === "hourly" ? 3600000 : 86400000;
-
   return Math.ceil(duration / unit);
 };
 
@@ -434,12 +443,21 @@ const checkCar = async (req, carId) => {
 };
 
 const getCarRate = (car, type) => {
-  const rate = Number(
-    type === "hourly" ? car.hourlyRent : car.dailyRent
-  );
+  let rate;
+
+  if (type === "hourly") {
+    rate = Number(car.hourlyRent);
+  } else if (type === "km") {
+    rate = Number(car.perKmRent);
+  } else if (type === "miles") {
+    rate = Number(car.perMileRent);
+  } else {
+    // default = daily
+    rate = Number(car.dailyRent);
+  }
 
   if (!Number.isFinite(rate) || rate <= 0) {
-    throw fail("Please set a valid car rental rate.", 400);
+    throw fail("Please set a valid car rental rate for this rental type.", 400);
   }
 
   return rate;
@@ -454,7 +472,7 @@ const populateBooking = (query) =>
     .populate("customerId", "name phone photo")
     .populate(
       "carId",
-      "name brand model numberPlate images dailyRent hourlyRent status"
+      "name brand model numberPlate images dailyRent hourlyRent perKmRent perMileRent status"
     )
     .populate(
       "driverId",
@@ -1162,10 +1180,22 @@ export const createBooking = wrap(async (req, res) => {
     d.returnDate
   );
 
-  const type = d.rentType || "daily";
-  if (!["daily", "hourly"].includes(type)) throw fail("Invalid rental type.", 400);
-  const rate = getCarRate(car, type);
-  const units = getUnits(start, end, type);
+  const type = d.rentType || booking.rentType;
+  if (!["daily", "hourly", "km", "miles"].includes(type)) {
+    throw fail("Invalid rental type. Allowed: daily, hourly, km, miles.", 400);
+  }
+
+  const rate = (id(newCarId) !== id(booking.carId) || type !== booking.rentType)
+    ? getCarRate(car, type)
+    : booking.rentRate;
+
+  const units = getUnits(
+    start,
+    end,
+    type,
+    d.rentalUnits ?? d.units ?? d.distance ?? booking.rentalUnits
+  );
+
   const rentAmount = money(units * rate);
 
   const discount = checkAmount(
@@ -1468,8 +1498,14 @@ export const extendBooking = wrap(async (req, res) => {
     if (await hasDriverCollision(req, booking.driverId, booking.pickupDate, end, booking._id, session))
       throw fail("Driver is already booked during the extended dates.", 409);
     booking.returnDate = end;
-    booking.rentalUnits = getUnits(booking.pickupDate, end, booking.rentType);
-    booking.rentalAmount = money(booking.rentalUnits * booking.rentRate);
+    // Only recalculate units from dates for time-based rentals
+    if (booking.rentType === "daily" || booking.rentType === "hourly") {
+      booking.rentalUnits = getUnits(booking.pickupDate, end, booking.rentType);
+      booking.rentalAmount = money(booking.rentalUnits * booking.rentRate);
+    } else {
+      // For km / miles → keep existing units (or allow override if you want later)
+      booking.rentalAmount = money(booking.rentalUnits * booking.rentRate);
+    }
     if (booking.driverId && booking.driverPaymentType === "percentage") {
       const rate = Number(booking.driverPaymentRate);
       if (booking.driverPaymentRate == null || !Number.isFinite(rate) || rate < 0 || rate > 100)

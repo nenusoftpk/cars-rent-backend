@@ -160,7 +160,7 @@ const bookingSchema = new Schema(
     // Rental Pricing
     rentType: {
       type: String,
-      enum: ["daily", "hourly"],
+      enum: ["daily", "hourly", "km", "miles"],
       default: "daily",
     },
 

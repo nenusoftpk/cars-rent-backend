@@ -36,7 +36,6 @@ const emailField = Joi.string()
     "string.email": "Please enter a valid email address.",
   });
 
-
 const cnicField = Joi.string()
   .trim()
   .pattern(/^\d{5}-?\d{7}-?\d$/)
@@ -45,7 +44,6 @@ const cnicField = Joi.string()
     "string.pattern.base":
       "Enter a valid 13-digit CNIC number, for example 35202-1234567-1.",
   });
-
 
 const optionalText = (max = 255) =>
   Joi.string().trim().max(max).allow("", null);
@@ -80,6 +78,11 @@ const guarantorFields = (n) => ({
       "string.pattern.base":
         `Enter a valid Pakistani mobile number for guarantor ${n}.`,
     }),
+
+  // NEW GUARANTOR FIELDS
+  [`guarantor${n}FatherName`]: optionalText(120),
+  [`guarantor${n}CurrentAddress`]: optionalText(500),
+  [`guarantor${n}PermanentAddress`]: optionalText(500),
 });
 
 const customerFields = {
@@ -91,7 +94,15 @@ const customerFields = {
   email: emailField,
   gender: Joi.string().valid("male", "female", "other", "").allow(null),
   type: Joi.string().valid("", "Regular", "VIP", "Corporate").allow(null),
+
+  // NEW CUSTOMER FIELDS (replace the old single "address")
+  fatherName: optionalText(120),
+  currentAddress: optionalText(500),
+  permanentAddress: optionalText(500),
+
+  // Keep old "address" for backward compatibility (optional)
   address: optionalText(500),
+
   city: optionalText(100),
   cnic: cnicField,
   licenseNo: optionalText(80),
@@ -122,6 +133,17 @@ const customerFields = {
 export const createCustomerSchema = Joi.object({
   ...customerFields,
   name: nameField.required(),
+  // Make current address required on create (same as the form)
+  currentAddress: Joi.string()
+    .trim()
+    .min(1)
+    .max(500)
+    .required()
+    .messages({
+      "string.empty": "Current address is required.",
+      "any.required": "Current address is required.",
+      "string.max": "Current address cannot exceed 500 characters.",
+    }),
 })
   .or("mobile", "phone")
   .custom((value, helpers) => {
@@ -149,7 +171,7 @@ export const createCustomerSchema = Joi.object({
 export const updateCustomerSchema = Joi.object({
   ...customerFields,
 })
-  .min(0) // ← important: allow empty body (files only)
+  .min(0) // allow empty body (files only)
   .custom((value, helpers) => {
     if (value.mobile && value.phone && value.mobile !== value.phone) {
       return helpers.message("Mobile and phone cannot have different values.");
