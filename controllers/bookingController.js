@@ -1,4 +1,4 @@
-// bookingController.js  (complete updated file)
+// bookingController.js  (complete – original + Third-Party Commission Snapshot)
 
 import mongoose from "mongoose";
 import CarInspection from "../models/CarInspection.js";
@@ -16,6 +16,7 @@ import Setting from "../models/Setting.js";
 
 import { wrap, send, fail, paging } from "../utils/http.js";
 import { scope, tenantOnly, checkRef } from "../services/scope.js";
+import { buildCommissionSnapshot } from "../services/commissionService.js";
 
 // ======================================================
 // HELPERS
@@ -24,8 +25,14 @@ import { scope, tenantOnly, checkRef } from "../services/scope.js";
 const toCents = (value) => Math.round(Number(value || 0) * 100);
 const money = (value) => toCents(value) / 100;
 const rentalPaymentTypes = new Set(["advance", "rental", "final"]);
+
 const paymentSummary = (payments) => {
-  const totals = { received: 0, refunded: 0, securityReceived: 0, securityRefunded: 0 };
+  const totals = {
+    received: 0,
+    refunded: 0,
+    securityReceived: 0,
+    securityRefunded: 0,
+  };
   for (const p of payments) {
     if (p.status !== "completed") continue;
     const value = toCents(p.amount);
@@ -36,22 +43,27 @@ const paymentSummary = (payments) => {
   }
   return totals;
 };
+
 const assertFinancialUpdate = (booking, payments) => {
   const t = paymentSummary(payments);
   const net = t.received - t.refunded;
   if (toCents(booking.totalAmount) < net)
-    throw fail("Booking total cannot be less than rental payments already received. Refund the excess first.", 409);
+    throw fail(
+      "Booking total cannot be less than rental payments already received. Refund the excess first.",
+      409
+    );
   if (toCents(booking.securityDeposit) < t.securityReceived)
-    throw fail("Required security cannot be reduced below the deposit already received.", 409);
+    throw fail(
+      "Required security cannot be reduced below the deposit already received.",
+      409
+    );
 };
 
-const id = (value) =>
-  String(value?._id || value || "");
+const id = (value) => String(value?._id || value || "");
 
 const tenant = (req) => tenantOnly(req);
 const bookingScope = (req) => scope(req, "Booking");
 
-// Capture the current business Terms & Conditions
 const getBookingTerms = async (req, session) => {
   const settings = await Setting.findOne(tenant(req))
     .select("termsAndConditions")
@@ -60,15 +72,14 @@ const getBookingTerms = async (req, session) => {
 
   return Array.isArray(settings?.termsAndConditions)
     ? settings.termsAndConditions
-      .filter((term) => typeof term === "string")
-      .map((term) => term.trim())
-      .filter(Boolean)
+        .filter((term) => typeof term === "string")
+        .map((term) => term.trim())
+        .filter(Boolean)
     : [];
 };
 
 const isOwnEmployee = (req) =>
-  req.tenant.role === "employee" &&
-  req.tenant.dataScope === "own";
+  req.tenant.role === "employee" && req.tenant.dataScope === "own";
 
 const isAdmin = (req) =>
   ["admin", "super-admin"].includes(req.tenant.role);
@@ -87,7 +98,6 @@ const checkAmount = (value, name) => {
   ) {
     throw fail(`Enter a valid ${name}.`, 400);
   }
-
   return money(value);
 };
 
@@ -98,44 +108,67 @@ const checkDates = (pickup, returned) => {
   if (Number.isNaN(start.getTime())) {
     throw fail("Enter a valid pickup date.", 400);
   }
-
   if (Number.isNaN(end.getTime())) {
     throw fail("Enter a valid return date.", 400);
   }
-
   if (end <= start) {
     throw fail("Return date must be after pickup date.", 400);
   }
-
   return { start, end };
 };
 
 const getUnits = (start, end, type, providedUnits = null) => {
-  // For distance-based bookings, use the units sent by frontend
   if (type === "km" || type === "miles") {
     const units = Number(providedUnits);
-    if (!Number.isFinite(units) || units <= 0) {
-      throw fail("Please enter a valid number of kilometers / miles.", 400);
+    if (
+      providedUnits === null ||
+      providedUnits === undefined ||
+      providedUnits === "" ||
+      !Number.isFinite(units) ||
+      units <= 0
+    ) {
+      throw fail(
+        type === "km"
+          ? "Please enter a valid kilometer distance."
+          : "Please enter a valid mile distance.",
+        400
+      );
     }
     return units;
   }
 
-  // Time-based (daily / hourly)
+  if (type !== "daily" && type !== "hourly") {
+    throw fail("Invalid rental type.", 400);
+  }
+
   const duration = end.getTime() - start.getTime();
-  const unit = type === "hourly" ? 3600000 : 86400000;
+  const unit = type === "hourly" ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
   return Math.ceil(duration / unit);
 };
 
 const getRentalTotal = (booking) => {
-  const extra = ["extraDayCharges", "extraHourCharges", "extraKmCharges", "lateCharges", "damageCharges", "fuelCharges", "otherCharges"]
-    .reduce((sum, key) => sum + toCents(booking[key]), 0);
+  const extra = [
+    "extraDayCharges",
+    "extraHourCharges",
+    "extraKmCharges",
+    "lateCharges",
+    "damageCharges",
+    "fuelCharges",
+    "otherCharges",
+  ].reduce((sum, key) => sum + toCents(booking[key]), 0);
 
   const custom = (booking.charges || []).reduce(
     (sum, charge) => sum + toCents(charge.amount),
     0
   );
 
-  return (toCents(booking.rentalAmount) + extra + custom - toCents(booking.discount)) / 100;
+  return (
+    (toCents(booking.rentalAmount) +
+      extra +
+      custom -
+      toCents(booking.discount)) /
+    100
+  );
 };
 
 const addHistory = (booking, text, userId) => {
@@ -165,56 +198,29 @@ const checkEmployee = async (req, employeeId) => {
   }
 };
 
-
 const checkRelated = async (req, data) => {
   if (data.customerId) {
-    await checkRef(
-      Customer,
-      data.customerId,
-      req,
-      "Customer"
-    );
+    await checkRef(Customer, data.customerId, req, "Customer");
   }
-
   if (data.carId) {
-    await checkRef(
-      Car,
-      data.carId,
-      req,
-      "Car"
-    );
+    await checkRef(Car, data.carId, req, "Car");
   }
-
   if (data.driverId) {
-    await checkRef(
-      Driver,
-      data.driverId,
-      req,
-      "Driver"
-    );
+    await checkRef(Driver, data.driverId, req, "Driver");
   }
-
   if (data.employeeId !== undefined) {
     if (req.tenant.role === "employee") {
-      throw fail(
-        "Only an admin can assign or reassign bookings.",
-        403
-      );
+      throw fail("Only an admin can assign or reassign bookings.", 403);
     }
-
     if (data.employeeId) {
       await checkEmployee(req, data.employeeId);
     }
   }
 };
 
-
 // ======================================================
 // DRIVER PAYMENT
 // ======================================================
-
-// Driver payment is a business expense.
-// It must NOT be added to the customer invoice.
 
 const getDriverPayment = async (
   req,
@@ -227,7 +233,6 @@ const getDriverPayment = async (
     if (override !== undefined && Number(override) !== 0) {
       throw fail("Select a driver before setting payment.", 400);
     }
-
     return {
       driverPaymentType: "fixed",
       driverPaymentAmount: 0,
@@ -243,7 +248,6 @@ const getDriverPayment = async (
   if (!driver) {
     throw fail("Driver not found in your business.", 404);
   }
-
   if (driver.status === "inactive") {
     throw fail("This driver is inactive.", 400);
   }
@@ -259,7 +263,6 @@ const getDriverPayment = async (
     throw fail("Driver has an invalid payment rate.", 400);
   }
 
-  // Preserve an existing agreement if nothing relevant changed.
   if (
     previousBooking &&
     id(previousBooking.driverId) === id(driverId) &&
@@ -267,27 +270,23 @@ const getDriverPayment = async (
     override === undefined
   ) {
     return {
-      driverPaymentType:
-        previousBooking.driverPaymentType || "fixed",
-      driverPaymentAmount:
-        money(previousBooking.driverPaymentAmount),
-      driverPaymentRate: money(previousBooking.driverPaymentRate ?? paymentRate),
+      driverPaymentType: previousBooking.driverPaymentType || "fixed",
+      driverPaymentAmount: money(previousBooking.driverPaymentAmount),
+      driverPaymentRate: money(
+        previousBooking.driverPaymentRate ?? paymentRate
+      ),
     };
   }
 
   let amount =
     paymentType === "percentage"
-      ? money(rentalAmount * paymentRate / 100)
+      ? money((rentalAmount * paymentRate) / 100)
       : money(paymentRate);
 
   if (override !== undefined) {
     if (!isAdmin(req)) {
-      throw fail(
-        "Only an admin can change driver payment.",
-        403
-      );
+      throw fail("Only an admin can change driver payment.", 403);
     }
-
     amount = checkAmount(override, "driver payment");
   }
 
@@ -298,11 +297,12 @@ const getDriverPayment = async (
   };
 };
 
-// ======================================================
-// DRIVER PAYMENT EXPENSE PROTECTION
-// ======================================================
-
-const checkDriverExpenses = async (req, booking, newDriverId, session = null) => {
+const checkDriverExpenses = async (
+  req,
+  booking,
+  newDriverId,
+  session = null
+) => {
   if (id(booking.driverId) === id(newDriverId)) return;
 
   const exists = await Expense.exists({
@@ -320,7 +320,7 @@ const checkDriverExpenses = async (req, booking, newDriverId, session = null) =>
 };
 
 // ======================================================
-// CAR AVAILABILITY
+// CAR / DRIVER AVAILABILITY + LOCKING
 // ======================================================
 
 const hasCollision = async (
@@ -338,49 +338,62 @@ const hasCollision = async (
     pickupDate: { $lt: returnDate },
     returnDate: { $gt: pickupDate },
   };
-
-  if (excludeId) {
-    filter._id = { $ne: excludeId };
-  }
-
+  if (excludeId) filter._id = { $ne: excludeId };
   return Boolean(await Booking.exists(filter).session(session));
 };
 
-// Driver collision uses the same half-open date window as car reservations.
-const hasDriverCollision = async (req, driverId, start, end, excludeId = null, session = null) => {
+const hasDriverCollision = async (
+  req,
+  driverId,
+  start,
+  end,
+  excludeId = null,
+  session = null
+) => {
   if (!driverId) return false;
   const filter = {
-    ...tenant(req), driverId,
+    ...tenant(req),
+    driverId,
     status: { $in: ["reserved", "on_rent"] },
-    pickupDate: { $lt: end }, returnDate: { $gt: start },
+    pickupDate: { $lt: end },
+    returnDate: { $gt: start },
   };
   if (excludeId) filter._id = { $ne: excludeId };
   return Boolean(await Booking.exists(filter).session(session));
 };
 
-// Serialize competing reservations by writing the same Car and Driver documents
-// inside a transaction. All booking writers must use this convention.
-// Lock all affected resources in deterministic order to avoid deadlocks.
-// All other booking writers and inspection handover writers must follow this protocol.
 const withReservationLock = async (req, carIds, driverIds, fn) => {
   const session = await mongoose.startSession();
   try {
     return await session.withTransaction(async () => {
       const resources = [
-        ...[...new Set([carIds].flat().filter(Boolean).map(id))].map(key => ({ model: Car, key, kind: "Car" })),
-        ...[...new Set([driverIds].flat().filter(Boolean).map(id))].map(key => ({ model: Driver, key, kind: "Driver" })),
-      ].sort((a, b) => `${a.kind}:${a.key}`.localeCompare(`${b.kind}:${b.key}`));
+        ...[...new Set([carIds].flat().filter(Boolean).map(id))].map(
+          (key) => ({ model: Car, key, kind: "Car" })
+        ),
+        ...[...new Set([driverIds].flat().filter(Boolean).map(id))].map(
+          (key) => ({ model: Driver, key, kind: "Driver" })
+        ),
+      ].sort((a, b) =>
+        `${a.kind}:${a.key}`.localeCompare(`${b.kind}:${b.key}`)
+      );
+
       for (const resource of resources) {
         const filter = { _id: resource.key, ...tenant(req) };
         if (resource.kind === "Driver") filter.status = { $ne: "inactive" };
-        const lock = await resource.model.updateOne(filter, { $inc: { __v: 1 } }, { session });
-        if (!lock.matchedCount) throw fail(`${resource.kind} not found or unavailable.`, 409);
+        const lock = await resource.model.updateOne(
+          filter,
+          { $inc: { __v: 1 } },
+          { session }
+        );
+        if (!lock.matchedCount)
+          throw fail(`${resource.kind} not found or unavailable.`, 409);
       }
       return fn(session);
     });
-  } finally { await session.endSession(); }
+  } finally {
+    await session.endSession();
+  }
 };
-
 
 const lockBooking = async (req, bookingId, session) => {
   const filter = {
@@ -390,37 +403,30 @@ const lockBooking = async (req, bookingId, session) => {
 
   const lock = await Booking.updateOne(
     filter,
-    {
-      $inc: { __v: 1 },
-    },
+    { $inc: { __v: 1 } },
     { session }
   );
 
   if (!lock.matchedCount) {
-    throw fail(
-      "Booking not found or access denied.",
-      404
-    );
+    throw fail("Booking not found or access denied.", 404);
   }
 
-  const booking = await Booking.findOne(filter)
-    .session(session);
-
+  const booking = await Booking.findOne(filter).session(session);
   if (!booking) {
-    throw fail(
-      "Booking not found or access denied.",
-      404
-    );
+    throw fail("Booking not found or access denied.", 404);
   }
-
   return booking;
 };
 
-
 const loadInspectionMap = async (req, bookingIds) => {
   if (!bookingIds.length) return new Map();
-  const records = await CarInspection.find({ ...tenant(req), bookingId: { $in: bookingIds } })
-    .populate("inspectedBy", "name").lean();
+  const records = await CarInspection.find({
+    ...tenant(req),
+    bookingId: { $in: bookingIds },
+  })
+    .populate("inspectedBy", "name")
+    .lean();
+
   const map = new Map();
   for (const inspection of records) {
     const key = id(inspection.bookingId);
@@ -432,34 +438,30 @@ const loadInspectionMap = async (req, bookingIds) => {
 
 const checkCar = async (req, carId) => {
   const car = await checkRef(Car, carId, req, "Car");
-
-  if (
-    ["maintenance", "out_of_service"].includes(car.status)
-  ) {
+  if (["maintenance", "out_of_service"].includes(car.status)) {
     throw fail("This car is currently unavailable.", 400);
   }
-
   return car;
 };
 
 const getCarRate = (car, type) => {
-  let rate;
-
-  if (type === "hourly") {
-    rate = Number(car.hourlyRent);
-  } else if (type === "km") {
-    rate = Number(car.perKmRent);
-  } else if (type === "miles") {
-    rate = Number(car.perMileRent);
-  } else {
-    // default = daily
-    rate = Number(car.dailyRent);
+  const rateFields = {
+    daily: "dailyRent",
+    hourly: "hourlyRent",
+    km: "perKmRent",
+    miles: "perMileRent",
+  };
+  const field = rateFields[type];
+  if (!field) {
+    throw fail(
+      "Invalid rental type. Allowed: daily, hourly, km, miles.",
+      400
+    );
   }
-
+  const rate = Number(car[field]);
   if (!Number.isFinite(rate) || rate <= 0) {
-    throw fail("Please set a valid car rental rate for this rental type.", 400);
+    throw fail(`Please set a valid ${type} rental rate for this car.`, 400);
   }
-
   return rate;
 };
 
@@ -472,12 +474,9 @@ const populateBooking = (query) =>
     .populate("customerId", "name phone photo")
     .populate(
       "carId",
-      "name brand model numberPlate images dailyRent hourlyRent perKmRent perMileRent status"
+      "name brand model numberPlate images dailyRent hourlyRent perKmRent perMileRent status ownershipType"
     )
-    .populate(
-      "driverId",
-      "name phone paymentType paymentRate"
-    )
+    .populate("driverId", "name phone paymentType paymentRate")
     .populate("employeeId", "name email")
     .populate("createdBy", "name")
     .populate("issueInspection.inspectedBy", "name")
@@ -489,7 +488,6 @@ const populateBooking = (query) =>
 
 const formatInspection = (inspection) => {
   if (!inspection) return null;
-
   return {
     at: inspection.inspectionDate,
     meter: inspection.meterReading,
@@ -559,24 +557,30 @@ const formatBooking = (
 
     driverPaymentType: b.driverPaymentType || "fixed",
     driverPaymentAmount: payable,
-    driverPaymentRate: b.driverPaymentRate == null ? null : money(b.driverPaymentRate),
+    driverPaymentRate:
+      b.driverPaymentRate == null ? null : money(b.driverPaymentRate),
     driverPaid: paidToDriver,
-    driverPending: money(
-      Math.max(0, payable - paidToDriver)
-    ),
+    driverPending: money(Math.max(0, payable - paidToDriver)),
 
     staffId: id(employee),
-    staffName:
-      employee?.name || b.createdBy?.name || "",
+    staffName: employee?.name || b.createdBy?.name || "",
 
     pickupAt: b.pickupDate,
     returnAt: b.returnDate,
 
     rateType: b.rentType,
     rate: b.rentRate,
+    rentalUnits: b.rentalUnits,
     days: b.rentalUnits,
-    rentAmount: b.rentalAmount,
+    rentalUnitLabel:
+      {
+        daily: "days",
+        hourly: "hours",
+        km: "kilometers",
+        miles: "miles",
+      }[b.rentType] || "days",
 
+    rentAmount: b.rentalAmount,
     total: b.totalAmount,
 
     status: labels[b.status] || b.status,
@@ -588,12 +592,19 @@ const formatBooking = (
       ? b.termsAndConditions
       : [],
 
+    // Commission snapshot (read-only for frontend)
+    commissionSnapshot: b.commissionSnapshot || null,
+    isCommissionCar:
+      (b.commissionSnapshot?.ownershipType || "business_owned") ===
+      "commission",
+
     issue: formatInspection(inspections?.issue || b.issueInspection),
-    returnInfo: formatInspection(inspections?.return || b.returnInspection),
+    returnInfo: formatInspection(
+      inspections?.return || b.returnInspection
+    ),
 
     charges: [
       ...(b.charges || []),
-
       ...[
         ["Extra Day Charge", b.extraDayCharges],
         ["Extra Hour Charge", b.extraHourCharges],
@@ -604,10 +615,7 @@ const formatBooking = (
         ["Other Charge", b.otherCharges],
       ]
         .filter(([, amount]) => Number(amount) > 0)
-        .map(([label, amount]) => ({
-          label,
-          amount,
-        })),
+        .map(([label, amount]) => ({ label, amount })),
     ],
 
     history: b.history || [],
@@ -615,24 +623,21 @@ const formatBooking = (
     depositPaid: b.securityReceived || 0,
     depositRefunded: b.securityRefunded || 0,
     depositAdjusted: b.securityDeduction || 0,
-
     depositHeld: money(
       Math.max(
         0,
         (b.securityReceived || 0) -
-        (b.securityRefunded || 0) -
-        (b.securityDeduction || 0)
+          (b.securityRefunded || 0) -
+          (b.securityDeduction || 0)
       )
     ),
   };
 
   if (payments !== null) {
-    const completed = payments.filter(
-      (p) => p.status === "completed"
-    );
-
+    const completed = payments.filter((p) => p.status === "completed");
     const t = paymentSummary(completed);
     const netPaid = t.received - t.refunded;
+
     result.paid = money(netPaid / 100);
     result.received = t.received / 100;
     result.refunded = t.refunded / 100;
@@ -640,7 +645,13 @@ const formatBooking = (
     result.outstanding = result.balance;
     result.depositPaid = t.securityReceived / 100;
     result.depositRefunded = t.securityRefunded / 100;
-    result.depositHeld = Math.max(0, t.securityReceived - t.securityRefunded - toCents(b.securityDeduction)) / 100;
+    result.depositHeld =
+      Math.max(
+        0,
+        t.securityReceived -
+          t.securityRefunded -
+          toCents(b.securityDeduction)
+      ) / 100;
 
     result.payments = completed.map(formatPayment);
   }
@@ -675,15 +686,10 @@ const getDriverPaid = async (req, bookingId, driverId, session = null) => {
     .lean();
 
   return money(
-    expenses.reduce(
-      (sum, expense) => sum + Number(expense.amount || 0),
-      0
-    )
+    expenses.reduce((sum, expense) => sum + Number(expense.amount || 0), 0)
   );
 };
 
-// Helper used by create / update / extend / cancel so the client always
-// receives the same shape as getBooking / listBookings.
 const loadAndFormatBooking = async (req, bookingId) => {
   const booking = await populateBooking(
     Booking.findOne({
@@ -749,9 +755,9 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
     .populate("carId", "name numberPlate brand model")
     .select(
       "_id bookingNumber invoiceNumber customerId carId status " +
-      "pickupDate returnDate actualReturnDate updatedAt " +
-      "totalAmount securityDeposit securityReceived " +
-      "securityRefunded securityDeduction"
+        "pickupDate returnDate actualReturnDate updatedAt " +
+        "totalAmount securityDeposit securityReceived " +
+        "securityRefunded securityDeduction"
     )
     .lean();
 
@@ -804,9 +810,12 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
       pickup >= now &&
       pickup <= horizon
     ) {
-      const daysLeft = Math.ceil((pickup.getTime() - now.getTime()) / 86400000);
+      const daysLeft = Math.ceil(
+        (pickup.getTime() - now.getTime()) / 86400000
+      );
       const category = daysLeft <= 1 ? "due_soon" : "upcoming";
-      const priority = daysLeft <= 1 ? "high" : daysLeft <= 3 ? "medium" : "low";
+      const priority =
+        daysLeft <= 1 ? "high" : daysLeft <= 3 ? "medium" : "low";
 
       push({
         id: `pickup:${bookingId}:${dateKey(pickup)}`,
@@ -816,7 +825,9 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
         category,
         priority,
         dueDate: pickup,
-        message: `Pickup for ${carName}${carPlate ? ` (${carPlate})` : ""} with ${customerName} is due on ${pickup.toLocaleDateString()}.`,
+        message: `Pickup for ${carName}${
+          carPlate ? ` (${carPlate})` : ""
+        } with ${customerName} is due on ${pickup.toLocaleDateString()}.`,
         customerName,
         customerPhone: booking.customerId?.phone || "",
         carName,
@@ -834,7 +845,8 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
     ) {
       const daysLeft = Math.ceil((ret.getTime() - now.getTime()) / 86400000);
       const category = daysLeft <= 1 ? "due_soon" : "upcoming";
-      const priority = daysLeft <= 1 ? "high" : daysLeft <= 3 ? "medium" : "low";
+      const priority =
+        daysLeft <= 1 ? "high" : daysLeft <= 3 ? "medium" : "low";
 
       push({
         id: `return:${bookingId}:${dateKey(ret)}`,
@@ -844,7 +856,9 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
         category,
         priority,
         dueDate: ret,
-        message: `Return of ${carName}${carPlate ? ` (${carPlate})` : ""} from ${customerName} is due on ${ret.toLocaleDateString()}.`,
+        message: `Return of ${carName}${
+          carPlate ? ` (${carPlate})` : ""
+        } from ${customerName} is due on ${ret.toLocaleDateString()}.`,
         customerName,
         customerPhone: booking.customerId?.phone || "",
         carName,
@@ -865,7 +879,11 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
         category: "overdue",
         priority: "high",
         dueDate: ret,
-        message: `${carName}${carPlate ? ` (${carPlate})` : ""} rented by ${customerName} is ${daysOver} day${daysOver === 1 ? "" : "s"} overdue (due ${ret.toLocaleDateString()}).`,
+        message: `${carName}${
+          carPlate ? ` (${carPlate})` : ""
+        } rented by ${customerName} is ${daysOver} day${
+          daysOver === 1 ? "" : "s"
+        } overdue (due ${ret.toLocaleDateString()}).`,
         customerName,
         customerPhone: booking.customerId?.phone || "",
         carName,
@@ -876,7 +894,6 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
     }
 
     // ----- 4. Outstanding / partial balances -----
-    // Consider any non-cancelled booking that still has a rental balance.
     const completedPayments = paymentMap.get(bookingId) || [];
     const t = paymentSummary(completedPayments);
     const netPaid = t.received - t.refunded;
@@ -884,8 +901,6 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
     const balance = money(balanceCents / 100);
 
     if (balance > 0) {
-      // For completed bookings the due date is the actual/expected return;
-      // for active ones we treat the return date (or now if already overdue) as the due date.
       let due = ret || now;
       if (booking.status === "completed") {
         due = booking.actualReturnDate || ret || booking.updatedAt || now;
@@ -899,7 +914,8 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
         booking.status === "on_rent";
 
       const category = isOverdue ? "overdue" : "due_soon";
-      const priority = isOverdue || balanceCents >= 500000 ? "high" : "medium"; // ≥ 5 000 PKR
+      const priority =
+        isOverdue || balanceCents >= 500000 ? "high" : "medium"; // ≥ 5 000 PKR
 
       push({
         id: `balance:${bookingId}:${dateKey(due)}`,
@@ -931,7 +947,8 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
   const categoryOrder = { overdue: 0, due_soon: 1, upcoming: 2 };
 
   reminders.sort((a, b) => {
-    const cat = (categoryOrder[a.category] ?? 9) - (categoryOrder[b.category] ?? 9);
+    const cat =
+      (categoryOrder[a.category] ?? 9) - (categoryOrder[b.category] ?? 9);
     if (cat !== 0) return cat;
     const da = new Date(a.dueDate).getTime();
     const db = new Date(b.dueDate).getTime();
@@ -944,57 +961,67 @@ export const collectBookingReminders = async (req, daysBefore = 7) => {
 
 // ======================================================
 // 1. LIST BOOKINGS
-// GET /api/v1/bookings
 // ======================================================
 
 export const listBookings = wrap(async (req, res) => {
-  const filter = { ...bookingScope(req) };
+  const filter = {
+    ...bookingScope(req),
+  };
 
   const {
-    search,
     status,
-    customerId,
     carId,
+    customerId,
+    driverId,
     employeeId,
     from,
     to,
+    search,
   } = req.query;
 
-  if (status) filter.status = status;
-  if (customerId) filter.customerId = customerId;
-  if (carId) filter.carId = carId;
+  if (status) {
+    const allowed = ["reserved", "on_rent", "completed", "cancelled"];
+    if (!allowed.includes(status)) throw fail("Invalid status.", 400);
+    filter.status = status;
+  }
 
+  if (carId) {
+    if (!mongoose.isValidObjectId(carId)) throw fail("Invalid car ID.", 400);
+    filter.carId = carId;
+  }
+  if (customerId) {
+    if (!mongoose.isValidObjectId(customerId))
+      throw fail("Invalid customer ID.", 400);
+    filter.customerId = customerId;
+  }
+  if (driverId) {
+    if (!mongoose.isValidObjectId(driverId))
+      throw fail("Invalid driver ID.", 400);
+    filter.driverId = driverId;
+  }
   if (employeeId) {
+    if (!mongoose.isValidObjectId(employeeId))
+      throw fail("Invalid employee ID.", 400);
+
     if (
       isOwnEmployee(req) &&
       id(employeeId) !== id(req.tenant.userId)
     ) {
       throw fail("You can only view your own bookings.", 403);
     }
-
     filter.employeeId = employeeId;
   }
 
   if (from || to) {
     filter.pickupDate = {};
-
     if (from) {
       const start = new Date(from);
-
-      if (Number.isNaN(start.getTime())) {
-        throw fail("Invalid start date.", 400);
-      }
-
+      if (Number.isNaN(start.getTime())) throw fail("Invalid start date.", 400);
       filter.pickupDate.$gte = start;
     }
-
     if (to) {
       const end = new Date(to);
-
-      if (Number.isNaN(end.getTime())) {
-        throw fail("Invalid end date.", 400);
-      }
-
+      if (Number.isNaN(end.getTime())) throw fail("Invalid end date.", 400);
       if (/^\d{4}-\d{2}-\d{2}$/.test(to)) {
         end.setUTCDate(end.getUTCDate() + 1);
         filter.pickupDate.$lt = end;
@@ -1008,13 +1035,8 @@ export const listBookings = wrap(async (req, res) => {
     const escaped = search
       .trim()
       .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
     const regex = new RegExp(escaped, "i");
-
-    filter.$or = [
-      { bookingNumber: regex },
-      { invoiceNumber: regex },
-    ];
+    filter.$or = [{ bookingNumber: regex }, { invoiceNumber: regex }];
   }
 
   const { page, limit } = paging(req.query);
@@ -1026,30 +1048,27 @@ export const listBookings = wrap(async (req, res) => {
         .skip((page - 1) * limit)
         .limit(limit)
     ).lean(),
-
     Booking.countDocuments(filter),
   ]);
 
   const bookingIds = bookings.map((b) => b._id);
-
   const inspectionMap = await loadInspectionMap(req, bookingIds);
 
   const [payments, expenses] = bookingIds.length
     ? await Promise.all([
-      Payment.find({
-        ...tenant(req),
-        bookingId: { $in: bookingIds },
-        status: "completed",
-      }).lean(),
-
-      Expense.find({
-        ...tenant(req),
-        bookingId: { $in: bookingIds },
-        category: "driver_payment",
-      })
-        .select("bookingId driverId amount")
-        .lean(),
-    ])
+        Payment.find({
+          ...tenant(req),
+          bookingId: { $in: bookingIds },
+          status: "completed",
+        }).lean(),
+        Expense.find({
+          ...tenant(req),
+          bookingId: { $in: bookingIds },
+          category: "driver_payment",
+        })
+          .select("bookingId driverId amount")
+          .lean(),
+      ])
     : [[], []];
 
   const paymentMap = new Map();
@@ -1057,17 +1076,12 @@ export const listBookings = wrap(async (req, res) => {
 
   for (const payment of payments) {
     const key = id(payment.bookingId);
-
-    if (!paymentMap.has(key)) {
-      paymentMap.set(key, []);
-    }
-
+    if (!paymentMap.has(key)) paymentMap.set(key, []);
     paymentMap.get(key).push(payment);
   }
 
   for (const expense of expenses) {
     const key = `${id(expense.bookingId)}:${id(expense.driverId)}`;
-
     expenseMap.set(
       key,
       money((expenseMap.get(key) || 0) + expense.amount)
@@ -1076,7 +1090,6 @@ export const listBookings = wrap(async (req, res) => {
 
   const items = bookings.map((booking) => {
     const key = `${id(booking._id)}:${id(booking.driverId)}`;
-
     return formatBooking(
       booking,
       paymentMap.get(id(booking._id)) || [],
@@ -1098,7 +1111,6 @@ export const listBookings = wrap(async (req, res) => {
 
 // ======================================================
 // 2. GET SINGLE BOOKING
-// GET /api/v1/bookings/:id
 // ======================================================
 
 export const getBooking = wrap(async (req, res) => {
@@ -1107,65 +1119,39 @@ export const getBooking = wrap(async (req, res) => {
 
 // ======================================================
 // 3. CHECK CAR AVAILABILITY
-// GET /api/v1/bookings/availability
 // ======================================================
 
 export const checkAvailability = wrap(async (req, res) => {
-  const {
-    carId,
-    pickupDate,
-    returnDate,
-    excludeBookingId,
-  } = req.query;
+  const { carId, pickupDate, returnDate, excludeBookingId } = req.query;
 
-  if (!carId) {
-    throw fail("Please select a car.", 400);
-  }
+  if (!carId) throw fail("Please select a car.", 400);
 
   const car = await checkCar(req, carId);
   const { start, end } = checkDates(pickupDate, returnDate);
 
   let excludeId = null;
-
   if (excludeBookingId) {
     const booking = await Booking.findOne({
       _id: excludeBookingId,
       ...bookingScope(req),
     });
-
-    if (!booking) {
-      throw fail("Booking not found.", 404);
-    }
-
+    if (!booking) throw fail("Booking not found.", 404);
     if (id(booking.carId) !== id(carId)) {
-      throw fail(
-        "The selected booking belongs to another car.",
-        400
-      );
+      throw fail("The selected booking belongs to another car.", 400);
     }
-
     excludeId = booking._id;
   }
 
-  const collision = await hasCollision(
-    req,
-    carId,
-    start,
-    end,
-    excludeId
-  );
+  const collision = await hasCollision(req, carId, start, end, excludeId);
 
   send(res, {
     available: !collision,
-    reason: collision
-      ? "Car is already booked for these dates."
-      : "",
+    reason: collision ? "Car is already booked for these dates." : "",
   });
 });
 
 // ======================================================
-// 4. CREATE BOOKING
-// POST /api/v1/bookings
+// 4. CREATE BOOKING  (with commission snapshot)
 // ======================================================
 
 export const createBooking = wrap(async (req, res) => {
@@ -1175,39 +1161,32 @@ export const createBooking = wrap(async (req, res) => {
 
   const car = await checkCar(req, d.carId);
 
-  const { start, end } = checkDates(
-    d.pickupDate,
-    d.returnDate
-  );
+  const { start, end } = checkDates(d.pickupDate, d.returnDate);
 
-  const type = d.rentType || booking.rentType;
+  const type = String(d.rentType || "daily").toLowerCase();
   if (!["daily", "hourly", "km", "miles"].includes(type)) {
-    throw fail("Invalid rental type. Allowed: daily, hourly, km, miles.", 400);
+    throw fail(
+      "Invalid rental type. Allowed: daily, hourly, km, miles.",
+      400
+    );
   }
 
-  const rate = (id(newCarId) !== id(booking.carId) || type !== booking.rentType)
-    ? getCarRate(car, type)
-    : booking.rentRate;
+  const rate = getCarRate(car, type);
 
   const units = getUnits(
     start,
     end,
     type,
-    d.rentalUnits ?? d.units ?? d.distance ?? booking.rentalUnits
+    type === "km" || type === "miles"
+      ? d.rentalUnits ?? d.units ?? d.distance
+      : null
   );
 
   const rentAmount = money(units * rate);
 
-  const discount = checkAmount(
-    d.discount ?? 0,
-    "discount"
-  );
-
+  const discount = checkAmount(d.discount ?? 0, "discount");
   if (discount > rentAmount) {
-    throw fail(
-      "Discount cannot exceed the rental amount.",
-      400
-    );
+    throw fail("Discount cannot exceed the rental amount.", 400);
   }
 
   const driverId = d.driverId || null;
@@ -1223,107 +1202,134 @@ export const createBooking = wrap(async (req, res) => {
     ? req.tenant.userId
     : d.employeeId || null;
 
-  const booking = await withReservationLock(req, d.carId, driverId, async (session) => {
-    const currentCar = await Car.findOne({ _id: d.carId, ...tenant(req) }).session(session);
-    if (!currentCar || ["maintenance", "out_of_service"].includes(currentCar.status)) throw fail("Car is unavailable.", 409);
-    const carConflict = await Booking.exists({
-      ...tenant(req), carId: d.carId,
-      status: { $in: ["reserved", "on_rent"] },
-      pickupDate: { $lt: end }, returnDate: { $gt: start }
-    }).session(session);
-    if (carConflict) throw fail("This car is already booked for the selected dates.", 409);
-    if (await hasDriverCollision(req, driverId, start, end, null, session))
-      throw fail("This driver is already assigned during these dates.", 409);
+  // Permanent commission agreement snapshot
+  const commissionSnapshot = buildCommissionSnapshot(car);
 
-    // Get current business Terms & Conditions
-    const termsAndConditions = await getBookingTerms(req, session);
+  const booking = await withReservationLock(
+    req,
+    d.carId,
+    driverId,
+    async (session) => {
+      const currentCar = await Car.findOne({
+        _id: d.carId,
+        ...tenant(req),
+      }).session(session);
 
-    const [created] = await Booking.create([{
-      ...tenant(req),
+      if (
+        !currentCar ||
+        ["maintenance", "out_of_service"].includes(currentCar.status)
+      ) {
+        throw fail("Car is unavailable.", 409);
+      }
 
-      bookingNumber: makeNumber("BKG"),
-      invoiceNumber: makeNumber("INV"),
+      const carConflict = await Booking.exists({
+        ...tenant(req),
+        carId: d.carId,
+        status: { $in: ["reserved", "on_rent"] },
+        pickupDate: { $lt: end },
+        returnDate: { $gt: start },
+      }).session(session);
 
-      customerId: d.customerId,
-      carId: d.carId,
-      driverId,
-      ...driverPay,
-      employeeId,
+      if (carConflict) {
+        throw fail(
+          "This car is already booked for the selected dates.",
+          409
+        );
+      }
 
-      createdBy: req.tenant.userId,
+      if (await hasDriverCollision(req, driverId, start, end, null, session)) {
+        throw fail("This driver is already assigned during these dates.", 409);
+      }
 
-      pickupDate: start,
-      returnDate: end,
+      const termsAndConditions = await getBookingTerms(req, session);
 
-      pickupLocation: d.pickupLocation || "",
-      returnLocation: d.returnLocation || "",
+      const [created] = await Booking.create(
+        [
+          {
+            ...tenant(req),
 
-      rentType: type,
-      rentRate: rate,
-      rentalUnits: units,
-      rentalAmount: rentAmount,
-      discount,
+            bookingNumber: makeNumber("BKG"),
+            invoiceNumber: makeNumber("INV"),
 
-      totalAmount: money(rentAmount - discount),
+            customerId: d.customerId,
+            carId: d.carId,
+            driverId,
+            ...driverPay,
+            employeeId,
 
-      securityDeposit: checkAmount(
-        d.securityDeposit ?? 0,
-        "security deposit"
-      ),
-      securityStatus: Number(d.securityDeposit || 0) > 0 ? "pending" : "none",
+            createdBy: req.tenant.userId,
 
-      specialInstructions: d.specialInstructions || "",
+            pickupDate: start,
+            returnDate: end,
 
-      // Save business Terms & Conditions permanently
-      termsAndConditions,
+            pickupLocation: d.pickupLocation || "",
+            returnLocation: d.returnLocation || "",
 
-      status: "reserved",
+            rentType: type,
+            rentRate: rate,
+            rentalUnits: units,
+            rentalAmount: rentAmount,
+            discount,
 
-      history: [
-        {
-          text: "Booking created",
-          at: new Date(),
-          by: req.tenant.userId,
-        },
-      ],
-    }], { session });
-    return created;
-  });
+            totalAmount: money(rentAmount - discount),
 
-  // Always return the same shape used by getBooking / listBookings
+            securityDeposit: checkAmount(
+              d.securityDeposit ?? 0,
+              "security deposit"
+            ),
+            securityStatus:
+              Number(d.securityDeposit || 0) > 0 ? "pending" : "none",
+
+            specialInstructions: d.specialInstructions || "",
+            termsAndConditions,
+
+            // >>> Commission snapshot (frozen)
+            commissionSnapshot,
+
+            status: "reserved",
+
+            history: [
+              {
+                text: "Booking created",
+                at: new Date(),
+                by: req.tenant.userId,
+              },
+            ],
+          },
+        ],
+        { session }
+      );
+
+      return created;
+    }
+  );
+
   const formatted = await loadAndFormatBooking(req, booking._id);
   send(res, formatted, "Booking created successfully.", 201);
 });
 
 // ======================================================
-// 5. UPDATE BOOKING
-// PATCH /api/v1/bookings/:id
+// 5. UPDATE BOOKING  (refresh snapshot when car changes)
 // ======================================================
 
 export const updateBooking = wrap(async (req, res) => {
   const d = req.body;
 
   const termsOnly =
-    Object.keys(d).length === 1 &&
-    d.termsAndConditions !== undefined;
+    Object.keys(d).length === 1 && d.termsAndConditions !== undefined;
 
-  // Validate Terms & Conditions
   if (d.termsAndConditions !== undefined) {
     if (
       !Array.isArray(d.termsAndConditions) ||
-      d.termsAndConditions.some(
-        (term) => typeof term !== "string"
-      )
+      d.termsAndConditions.some((term) => typeof term !== "string")
     ) {
       throw fail("Invalid Terms & Conditions.", 400);
     }
-
     d.termsAndConditions = d.termsAndConditions
       .map((term) => term.trim())
       .filter(Boolean);
   }
 
-  // Update only booking-specific Terms & Conditions
   if (termsOnly) {
     const filter = {
       ...bookingScope(req),
@@ -1331,8 +1337,6 @@ export const updateBooking = wrap(async (req, res) => {
       status: "reserved",
     };
 
-    // Employees can edit terms only for bookings
-    // created by themselves.
     if (req.tenant.role === "employee") {
       filter.createdBy = req.tenant.userId;
     } else if (!isAdmin(req)) {
@@ -1342,10 +1346,7 @@ export const updateBooking = wrap(async (req, res) => {
     const updated = await Booking.findOneAndUpdate(
       filter,
       {
-        $set: {
-          termsAndConditions: d.termsAndConditions,
-        },
-
+        $set: { termsAndConditions: d.termsAndConditions },
         $push: {
           history: {
             text: "Terms & Conditions updated",
@@ -1353,15 +1354,9 @@ export const updateBooking = wrap(async (req, res) => {
             by: req.tenant.userId,
           },
         },
-
-        $inc: {
-          __v: 1,
-        },
+        $inc: { __v: 1 },
       },
-      {
-        new: true,
-        runValidators: true,
-      }
+      { new: true, runValidators: true }
     );
 
     if (!updated) {
@@ -1371,108 +1366,211 @@ export const updateBooking = wrap(async (req, res) => {
       );
     }
 
-    const formatted = await loadAndFormatBooking(
-      req,
-      updated._id
-    );
-
-    return send(
-      res,
-      formatted,
-      "Terms & Conditions updated successfully."
-    );
+    const formatted = await loadAndFormatBooking(req, updated._id);
+    return send(res, formatted, "Terms & Conditions updated successfully.");
   }
 
-  // Only admins can update terms together with
-  // other booking details.
-  if (
-    d.termsAndConditions !== undefined &&
-    !isAdmin(req)
-  ) {
-    throw fail(
-      "Please update Terms & Conditions separately.",
-      403
-    );
+  if (d.termsAndConditions !== undefined && !isAdmin(req)) {
+    throw fail("Please update Terms & Conditions separately.", 403);
   }
 
   await checkRelated(req, d);
-  const existing = await Booking.findOne({ _id: req.params.id, ...bookingScope(req) }).lean();
+
+  const existing = await Booking.findOne({
+    _id: req.params.id,
+    ...bookingScope(req),
+  }).lean();
+
   if (!existing) throw fail("Booking not found or access denied.", 404);
-  if (existing.status !== "reserved") throw fail("Only reserved bookings can be edited.", 409);
+  if (existing.status !== "reserved")
+    throw fail("Only reserved bookings can be edited.", 409);
+
   const newCarId = d.carId || existing.carId;
-  const newDriverId = d.driverId !== undefined ? d.driverId || null : existing.driverId;
-  const updated = await withReservationLock(req, [existing.carId, newCarId], [existing.driverId, newDriverId], async session => {
-    const booking = await lockBooking(req, existing._id, session);
-    if (booking.status !== "reserved") throw fail("Only reserved bookings can be edited.", 409);
-    // A concurrent request may have changed the resources before locks were acquired.
-    if (id(booking.carId) !== id(existing.carId) || id(booking.driverId) !== id(existing.driverId))
-      throw fail("Booking assignment changed. Please reload and retry.", 409);
-    const car = await Car.findOne({ _id: newCarId, ...tenant(req) }).session(session);
-    if (!car || ["maintenance", "out_of_service"].includes(car.status)) throw fail("Car unavailable.", 409);
-    const { start, end } = checkDates(d.pickupDate ?? booking.pickupDate, d.returnDate ?? booking.returnDate);
-    if (await hasCollision(req, newCarId, start, end, booking._id, session))
-      throw fail("This car is already booked for these dates.", 409);
-    if (await hasDriverCollision(req, newDriverId, start, end, booking._id, session))
-      throw fail("This driver is already assigned during these dates.", 409);
-    await checkDriverExpenses(req, booking, newDriverId, session);
-    const type = d.rentType || booking.rentType;
-    if (!["daily", "hourly"].includes(type)) throw fail("Invalid rental type.", 400);
-    const rate = id(newCarId) !== id(booking.carId) || type !== booking.rentType
-      ? getCarRate(car, type) : booking.rentRate;
-    const units = getUnits(start, end, type);
-    const rentAmount = money(units * rate);
-    const discount = d.discount !== undefined ? checkAmount(d.discount, "discount") : booking.discount;
-    if (discount > rentAmount) throw fail("Discount cannot exceed rental amount.", 400);
-    const driverPay = await getDriverPayment(req, newDriverId, rentAmount, d.driverPaymentAmount, booking);
-    const alreadyPaid = await getDriverPaid(req, booking._id, newDriverId, session);
-    if (toCents(driverPay.driverPaymentAmount) < toCents(alreadyPaid))
-      throw fail("Driver payment cannot be less than amount already paid.", 409);
-    if (d.customerId !== undefined && id(d.customerId) !== id(booking.customerId)) {
-      const existingPayments = await Payment.exists({ ...tenant(req), bookingId: booking._id }).session(session);
-      if (existingPayments) throw fail("Cannot change customer after payment activity.", 409);
-      booking.customerId = d.customerId;
-    }
-    booking.carId = newCarId;
-    booking.driverId = newDriverId;
-    booking.pickupDate = start;
-    booking.returnDate = end;
-    booking.rentType = type;
-    booking.rentRate = rate;
-    booking.rentalUnits = units;
-    booking.rentalAmount = rentAmount;
-    booking.discount = discount;
-    Object.assign(booking, driverPay);
-    if (d.employeeId !== undefined && !isOwnEmployee(req)) booking.employeeId = d.employeeId || null;
-    for (const field of [
-      "pickupLocation",
-      "returnLocation",
-      "specialInstructions"
-    ]) {
-      if (d[field] !== undefined) booking[field] = d[field];
-    }
+  const newDriverId =
+    d.driverId !== undefined ? d.driverId || null : existing.driverId;
 
-    // Update booking-specific Terms & Conditions
-    if (d.termsAndConditions !== undefined) {
-      booking.termsAndConditions = d.termsAndConditions;
+  const updated = await withReservationLock(
+    req,
+    [existing.carId, newCarId],
+    [existing.driverId, newDriverId],
+    async (session) => {
+      const booking = await lockBooking(req, existing._id, session);
 
-      addHistory(
-        booking,
-        "Terms & Conditions updated",
-        req.tenant.userId
+      if (booking.status !== "reserved")
+        throw fail("Only reserved bookings can be edited.", 409);
+
+      if (
+        id(booking.carId) !== id(existing.carId) ||
+        id(booking.driverId) !== id(existing.driverId)
+      ) {
+        throw fail(
+          "Booking assignment changed. Please reload and retry.",
+          409
+        );
+      }
+
+      const car = await Car.findOne({
+        _id: newCarId,
+        ...tenant(req),
+      }).session(session);
+
+      if (!car || ["maintenance", "out_of_service"].includes(car.status)) {
+        throw fail("Car unavailable.", 409);
+      }
+
+      const { start, end } = checkDates(
+        d.pickupDate ?? booking.pickupDate,
+        d.returnDate ?? booking.returnDate
       );
+
+      if (await hasCollision(req, newCarId, start, end, booking._id, session))
+        throw fail("This car is already booked for these dates.", 409);
+
+      if (
+        await hasDriverCollision(
+          req,
+          newDriverId,
+          start,
+          end,
+          booking._id,
+          session
+        )
+      )
+        throw fail("This driver is already assigned during these dates.", 409);
+
+      await checkDriverExpenses(req, booking, newDriverId, session);
+
+      const type = d.rentType || booking.rentType;
+      if (!["daily", "hourly", "km", "miles"].includes(type)) {
+        throw fail("Invalid rental type.", 400);
+      }
+
+      const rate =
+        id(newCarId) !== id(booking.carId) || type !== booking.rentType
+          ? getCarRate(car, type)
+          : booking.rentRate;
+
+      const units = getUnits(
+        start,
+        end,
+        type,
+        type === "km" || type === "miles"
+          ? d.rentalUnits ?? d.units ?? d.distance ?? booking.rentalUnits
+          : null
+      );
+
+      const rentAmount = money(units * rate);
+
+      const discount =
+        d.discount !== undefined
+          ? checkAmount(d.discount, "discount")
+          : booking.discount;
+
+      if (discount > rentAmount) {
+        throw fail("Discount cannot exceed rental amount.", 400);
+      }
+
+      const driverPay = await getDriverPayment(
+        req,
+        newDriverId,
+        rentAmount,
+        d.driverPaymentAmount,
+        booking
+      );
+
+      const alreadyPaid = await getDriverPaid(
+        req,
+        booking._id,
+        newDriverId,
+        session
+      );
+
+      if (toCents(driverPay.driverPaymentAmount) < toCents(alreadyPaid)) {
+        throw fail(
+          "Driver payment cannot be less than amount already paid.",
+          409
+        );
+      }
+
+      if (
+        d.customerId !== undefined &&
+        id(d.customerId) !== id(booking.customerId)
+      ) {
+        const existingPayments = await Payment.exists({
+          ...tenant(req),
+          bookingId: booking._id,
+        }).session(session);
+
+        if (existingPayments) {
+          throw fail("Cannot change customer after payment activity.", 409);
+        }
+        booking.customerId = d.customerId;
+      }
+
+      // Core fields
+      booking.carId = newCarId;
+      booking.driverId = newDriverId;
+      booking.pickupDate = start;
+      booking.returnDate = end;
+      booking.rentType = type;
+      booking.rentRate = rate;
+      booking.rentalUnits = units;
+      booking.rentalAmount = rentAmount;
+      booking.discount = discount;
+      Object.assign(booking, driverPay);
+
+      if (d.employeeId !== undefined && !isOwnEmployee(req)) {
+        booking.employeeId = d.employeeId || null;
+      }
+
+      for (const field of [
+        "pickupLocation",
+        "returnLocation",
+        "specialInstructions",
+      ]) {
+        if (d[field] !== undefined) booking[field] = d[field];
+      }
+
+      if (d.termsAndConditions !== undefined) {
+        booking.termsAndConditions = d.termsAndConditions;
+        addHistory(booking, "Terms & Conditions updated", req.tenant.userId);
+      }
+
+      if (d.securityDeposit !== undefined) {
+        booking.securityDeposit = checkAmount(
+          d.securityDeposit,
+          "security deposit"
+        );
+        if (!booking.securityReceived) {
+          booking.securityStatus = booking.securityDeposit
+            ? "pending"
+            : "none";
+        }
+      }
+
+      // >>> Refresh commission snapshot (only while still reserved)
+      booking.commissionSnapshot = buildCommissionSnapshot(car);
+
+      booking.totalAmount = getRentalTotal(booking);
+      if (booking.totalAmount < 0) {
+        throw fail("Booking total cannot be negative.", 400);
+      }
+
+      const payments = await Payment.find({
+        ...tenant(req),
+        bookingId: booking._id,
+        status: "completed",
+      })
+        .session(session)
+        .lean();
+
+      assertFinancialUpdate(booking, payments);
+
+      addHistory(booking, "Booking updated", req.tenant.userId);
+      await booking.save({ session });
+      return booking;
     }
-    if (d.securityDeposit !== undefined) {
-      booking.securityDeposit = checkAmount(d.securityDeposit, "security deposit");
-      if (!booking.securityReceived) booking.securityStatus = booking.securityDeposit ? "pending" : "none";
-    }
-    booking.totalAmount = getRentalTotal(booking);
-    if (booking.totalAmount < 0) throw fail("Booking total cannot be negative.", 400);
-    const payments = await Payment.find({ ...tenant(req), bookingId: booking._id, status: "completed" }).session(session).lean();
-    assertFinancialUpdate(booking, payments);
-    addHistory(booking, "Booking updated", req.tenant.userId);
-    await booking.save({ session });
-    return booking;
-  });
+  );
 
   const formatted = await loadAndFormatBooking(req, updated._id);
   send(res, formatted, "Booking updated successfully.");
@@ -1480,49 +1578,144 @@ export const updateBooking = wrap(async (req, res) => {
 
 // ======================================================
 // 6. EXTEND BOOKING
-// PATCH /api/v1/bookings/:id/extend
 // ======================================================
+
 export const extendBooking = wrap(async (req, res) => {
-  const existing = await Booking.findOne({ _id: req.params.id, ...bookingScope(req) }).lean();
+  const existing = await Booking.findOne({
+    _id: req.params.id,
+    ...bookingScope(req),
+  }).lean();
+
   if (!existing) throw fail("Booking not found.", 404);
-  if (!["reserved", "on_rent"].includes(existing.status)) throw fail("This booking cannot be extended.", 409);
-  const updated = await withReservationLock(req, existing.carId, existing.driverId, async session => {
-    const booking = await lockBooking(req, existing._id, session);
-    if (!["reserved", "on_rent"].includes(booking.status)) throw fail("This booking cannot be extended.", 409);
-    if (id(booking.carId) !== id(existing.carId) || id(booking.driverId) !== id(existing.driverId))
-      throw fail("Booking assignment changed. Please reload and retry.", 409);
-    const { end } = checkDates(booking.pickupDate, req.body.returnDate || req.body.returnAt);
-    if (end <= booking.returnDate) throw fail("Please select a later return date.", 400);
-    if (await hasCollision(req, booking.carId, booking.pickupDate, end, booking._id, session))
-      throw fail("Another booking exists during this extension.", 409);
-    if (await hasDriverCollision(req, booking.driverId, booking.pickupDate, end, booking._id, session))
-      throw fail("Driver is already booked during the extended dates.", 409);
-    booking.returnDate = end;
-    // Only recalculate units from dates for time-based rentals
-    if (booking.rentType === "daily" || booking.rentType === "hourly") {
-      booking.rentalUnits = getUnits(booking.pickupDate, end, booking.rentType);
-      booking.rentalAmount = money(booking.rentalUnits * booking.rentRate);
-    } else {
-      // For km / miles → keep existing units (or allow override if you want later)
-      booking.rentalAmount = money(booking.rentalUnits * booking.rentRate);
+  if (!["reserved", "on_rent"].includes(existing.status)) {
+    throw fail("This booking cannot be extended.", 409);
+  }
+
+  const updated = await withReservationLock(
+    req,
+    existing.carId,
+    existing.driverId,
+    async (session) => {
+      const booking = await lockBooking(req, existing._id, session);
+
+      if (!["reserved", "on_rent"].includes(booking.status)) {
+        throw fail("This booking cannot be extended.", 409);
+      }
+
+      if (
+        id(booking.carId) !== id(existing.carId) ||
+        id(booking.driverId) !== id(existing.driverId)
+      ) {
+        throw fail(
+          "Booking assignment changed. Please reload and retry.",
+          409
+        );
+      }
+
+      const { end } = checkDates(
+        booking.pickupDate,
+        req.body.returnDate || req.body.returnAt
+      );
+
+      if (end <= booking.returnDate) {
+        throw fail("Please select a later return date.", 400);
+      }
+
+      if (
+        await hasCollision(
+          req,
+          booking.carId,
+          booking.pickupDate,
+          end,
+          booking._id,
+          session
+        )
+      ) {
+        throw fail("Another booking exists during this extension.", 409);
+      }
+
+      if (
+        await hasDriverCollision(
+          req,
+          booking.driverId,
+          booking.pickupDate,
+          end,
+          booking._id,
+          session
+        )
+      ) {
+        throw fail(
+          "Driver is already booked during the extended dates.",
+          409
+        );
+      }
+
+      booking.returnDate = end;
+
+      if (booking.rentType === "daily" || booking.rentType === "hourly") {
+        booking.rentalUnits = getUnits(
+          booking.pickupDate,
+          end,
+          booking.rentType
+        );
+        booking.rentalAmount = money(
+          booking.rentalUnits * booking.rentRate
+        );
+      } else {
+        booking.rentalAmount = money(
+          booking.rentalUnits * booking.rentRate
+        );
+      }
+
+      if (booking.driverId && booking.driverPaymentType === "percentage") {
+        const rate = Number(booking.driverPaymentRate);
+        if (
+          booking.driverPaymentRate == null ||
+          !Number.isFinite(rate) ||
+          rate < 0 ||
+          rate > 100
+        ) {
+          throw fail("Historical driver percentage rate is invalid.", 409);
+        }
+        booking.driverPaymentAmount = money(
+          (booking.rentalAmount * rate) / 100
+        );
+      }
+
+      const alreadyPaid = await getDriverPaid(
+        req,
+        booking._id,
+        booking.driverId,
+        session
+      );
+
+      if (toCents(booking.driverPaymentAmount) < toCents(alreadyPaid)) {
+        throw fail(
+          "Extension would reduce driver payment below amount paid.",
+          409
+        );
+      }
+
+      booking.totalAmount = getRentalTotal(booking);
+      if (booking.totalAmount < 0) {
+        throw fail("Booking total cannot be negative.", 400);
+      }
+
+      const payments = await Payment.find({
+        ...tenant(req),
+        bookingId: booking._id,
+        status: "completed",
+      })
+        .session(session)
+        .lean();
+
+      assertFinancialUpdate(booking, payments);
+
+      addHistory(booking, "Booking extended", req.tenant.userId);
+      await booking.save({ session });
+      return booking;
     }
-    if (booking.driverId && booking.driverPaymentType === "percentage") {
-      const rate = Number(booking.driverPaymentRate);
-      if (booking.driverPaymentRate == null || !Number.isFinite(rate) || rate < 0 || rate > 100)
-        throw fail("Historical driver percentage rate is invalid.", 409);
-      booking.driverPaymentAmount = money(booking.rentalAmount * rate / 100);
-    }
-    const alreadyPaid = await getDriverPaid(req, booking._id, booking.driverId, session);
-    if (toCents(booking.driverPaymentAmount) < toCents(alreadyPaid))
-      throw fail("Extension would reduce driver payment below amount paid.", 409);
-    booking.totalAmount = getRentalTotal(booking);
-    if (booking.totalAmount < 0) throw fail("Booking total cannot be negative.", 400);
-    const payments = await Payment.find({ ...tenant(req), bookingId: booking._id, status: "completed" }).session(session).lean();
-    assertFinancialUpdate(booking, payments);
-    addHistory(booking, "Booking extended", req.tenant.userId);
-    await booking.save({ session });
-    return booking;
-  });
+  );
 
   const formatted = await loadAndFormatBooking(req, updated._id);
   send(res, formatted, "Booking extended successfully.");
@@ -1530,32 +1723,75 @@ export const extendBooking = wrap(async (req, res) => {
 
 // ======================================================
 // 7. CANCEL BOOKING
-// PATCH /api/v1/bookings/:id/cancel
 // ======================================================
+
 export const cancelBooking = wrap(async (req, res) => {
-  const existing = await Booking.findOne({ _id: req.params.id, ...bookingScope(req) }).lean();
+  const existing = await Booking.findOne({
+    _id: req.params.id,
+    ...bookingScope(req),
+  }).lean();
+
   if (!existing) throw fail("Booking not found.", 404);
-  if (existing.status !== "reserved") throw fail("Only reserved bookings can be cancelled.", 409);
-  const updated = await withReservationLock(req, existing.carId, existing.driverId, async session => {
-    const booking = await lockBooking(req, existing._id, session);
-    if (booking.status !== "reserved") throw fail("Only reserved bookings can be cancelled.", 409);
-    const [payments, driverExpense] = await Promise.all([
-      Payment.find({ ...tenant(req), bookingId: booking._id, status: "completed" }).session(session).lean(),
-      Expense.exists({ ...tenant(req), bookingId: booking._id, category: "driver_payment" }).session(session),
-    ]);
-    const t = paymentSummary(payments);
-    const rentalNet = t.received - t.refunded;
-    const securityHeld = t.securityReceived - t.securityRefunded - toCents(booking.securityDeduction);
-    if (req.body.refundAdvance || rentalNet !== 0 || securityHeld !== 0 || driverExpense)
-      throw fail("Settle rental payments, security deposits and driver expenses before cancellation.", 409);
-    booking.status = "cancelled";
-    booking.cancelledAt = new Date();
-    booking.cancelledBy = req.tenant.userId;
-    booking.cancellationReason = req.body.reason || "Cancelled by staff";
-    addHistory(booking, "Booking cancelled", req.tenant.userId);
-    await booking.save({ session });
-    return booking;
-  });
+  if (existing.status !== "reserved") {
+    throw fail("Only reserved bookings can be cancelled.", 409);
+  }
+
+  const updated = await withReservationLock(
+    req,
+    existing.carId,
+    existing.driverId,
+    async (session) => {
+      const booking = await lockBooking(req, existing._id, session);
+
+      if (booking.status !== "reserved") {
+        throw fail("Only reserved bookings can be cancelled.", 409);
+      }
+
+      const [payments, driverExpense] = await Promise.all([
+        Payment.find({
+          ...tenant(req),
+          bookingId: booking._id,
+          status: "completed",
+        })
+          .session(session)
+          .lean(),
+        Expense.exists({
+          ...tenant(req),
+          bookingId: booking._id,
+          category: "driver_payment",
+        }).session(session),
+      ]);
+
+      const t = paymentSummary(payments);
+      const rentalNet = t.received - t.refunded;
+      const securityHeld =
+        t.securityReceived -
+        t.securityRefunded -
+        toCents(booking.securityDeduction);
+
+      if (
+        req.body.refundAdvance ||
+        rentalNet !== 0 ||
+        securityHeld !== 0 ||
+        driverExpense
+      ) {
+        throw fail(
+          "Settle rental payments, security deposits and driver expenses before cancellation.",
+          409
+        );
+      }
+
+      booking.status = "cancelled";
+      booking.cancelledAt = new Date();
+      booking.cancelledBy = req.tenant.userId;
+      booking.cancellationReason =
+        req.body.reason || "Cancelled by staff";
+
+      addHistory(booking, "Booking cancelled", req.tenant.userId);
+      await booking.save({ session });
+      return booking;
+    }
+  );
 
   const formatted = await loadAndFormatBooking(req, updated._id);
   send(res, formatted, "Booking cancelled successfully.");
@@ -1563,58 +1799,34 @@ export const cancelBooking = wrap(async (req, res) => {
 
 // ======================================================
 // 8. BOOKING STATISTICS
-// GET /api/v1/bookings/stats
 // ======================================================
 
 export const getBookingStats = wrap(async (req, res) => {
   const filter = bookingScope(req);
 
-  const [
-    total,
-    reserved,
-    onRent,
-    completed,
-    cancelled,
-    totals,
-  ] = await Promise.all([
-    Booking.countDocuments(filter),
-
-    Booking.countDocuments({
-      ...filter,
-      status: "reserved",
-    }),
-
-    Booking.countDocuments({
-      ...filter,
-      status: "on_rent",
-    }),
-
-    Booking.countDocuments({
-      ...filter,
-      status: "completed",
-    }),
-
-    Booking.countDocuments({
-      ...filter,
-      status: "cancelled",
-    }),
-
-    Booking.aggregate([
-      {
-        $match: {
-          ...filter,
-          status: { $ne: "cancelled" },
+  const [total, reserved, onRent, completed, cancelled, totals] =
+    await Promise.all([
+      Booking.countDocuments(filter),
+      Booking.countDocuments({ ...filter, status: "reserved" }),
+      Booking.countDocuments({ ...filter, status: "on_rent" }),
+      Booking.countDocuments({ ...filter, status: "completed" }),
+      Booking.countDocuments({ ...filter, status: "cancelled" }),
+      Booking.aggregate([
+        {
+          $match: {
+            ...filter,
+            status: { $ne: "cancelled" },
+          },
         },
-      },
-      {
-        $group: {
-          _id: null,
-          totalAmount: { $sum: "$totalAmount" },
-          driverPayable: { $sum: "$driverPaymentAmount" },
+        {
+          $group: {
+            _id: null,
+            totalAmount: { $sum: "$totalAmount" },
+            driverPayable: { $sum: "$driverPaymentAmount" },
+          },
         },
-      },
-    ]),
-  ]);
+      ]),
+    ]);
 
   send(res, {
     total,

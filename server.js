@@ -44,6 +44,7 @@ import platformRoutes from "./routes/platformRoutes.js";
 // import uploadRoutes from "./routes/uploadRoutes.js";
 import documentRoutes from "./routes/documentRoutes.js";
 import platformAdminRoutes from "./routes/platformAdminRoutes.js";
+import commissionRoutes from "./routes/commissionRoutes.js";
 
 // ======================================================
 // APP CONFIGURATION
@@ -351,6 +352,7 @@ app.use(`${API_PREFIX}/reports`, reportRoutes);
 app.use(`${API_PREFIX}/ledger`, ledgerRoutes);
 app.use(`${API_PREFIX}/settings`, settingRoutes);
 app.use(`${API_PREFIX}/documents`, documentRoutes);
+app.use(`${API_PREFIX}/commissions`, commissionRoutes);
 
 
 // Profit

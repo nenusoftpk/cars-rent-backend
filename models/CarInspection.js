@@ -1,18 +1,72 @@
-
 import mongoose from "mongoose";
 
 const { Schema } = mongoose;
 
 // ======================================================
+// CHECKLIST ITEM (matches the physical form)
+// ======================================================
+const checklistItemSchema = new Schema(
+  {
+    key: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    label: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    // ok = checked/tick
+    // not_ok = unchecked / problem
+    // damaged = visible damage
+    // missing = item not present
+    status: {
+      type: String,
+      enum: ["ok", "not_ok", "damaged", "missing"],
+      default: "ok",
+    },
+    notes: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+      default: "",
+    },
+  },
+  { _id: false }
+);
+
+// ======================================================
+// DEFAULT CHECKLIST (exact points from the paper)
+// ======================================================
+export const DEFAULT_CHECKLIST = [
+  // Left column
+  { key: "external_cleanliness", label: "External Cleanliness" },
+  { key: "internal_cleanliness", label: "Internal Cleanliness" },
+  { key: "music_system", label: "Music System" },
+  { key: "air_conditioning", label: "Air Conditioning" },
+  { key: "spare_tyre_tools", label: "Spare Tyre & Tools" },
+  { key: "wipers", label: "Wipers" },
+  { key: "headlights_indicators", label: "Head Lights & Indicators" },
+
+  // Right column
+  { key: "side_mirrors", label: "Side Mirrors" },
+  { key: "rear_view_mirror", label: "Rear view Mirror" },
+  { key: "car_dashboard", label: "Car Dashboard" },
+  { key: "brakes", label: "Brakes" },
+  { key: "rim_tire", label: "Rim & Tire" },
+  { key: "hub_caps", label: "Hub Caps" },
+  { key: "cigarette_lighter", label: "Cigarettes Lighter" },
+];
+
+// ======================================================
 // CAR INSPECTION SCHEMA
 // ======================================================
-
 const carInspectionSchema = new Schema(
   {
     // --------------------------------------------------
     // BUSINESS & RELATIONSHIPS
     // --------------------------------------------------
-
     businessId: {
       type: Schema.Types.ObjectId,
       ref: "Business",
@@ -40,7 +94,6 @@ const carInspectionSchema = new Schema(
     // --------------------------------------------------
     // INSPECTION DETAILS
     // --------------------------------------------------
-
     type: {
       type: String,
       enum: ["issue", "return"],
@@ -73,9 +126,22 @@ const carInspectionSchema = new Schema(
     },
 
     // --------------------------------------------------
+    // CHECKLIST (matches the physical paper)
+    // --------------------------------------------------
+    checklist: {
+      type: [checklistItemSchema],
+      default: () =>
+        DEFAULT_CHECKLIST.map((item) => ({
+          key: item.key,
+          label: item.label,
+          status: "ok",
+          notes: "",
+        })),
+    },
+
+    // --------------------------------------------------
     // INSPECTION IMAGES
     // --------------------------------------------------
-
     photos: {
       type: [String],
       default: [],
@@ -90,7 +156,6 @@ const carInspectionSchema = new Schema(
     // --------------------------------------------------
     // CONDITION NOTES
     // --------------------------------------------------
-
     damageNotes: {
       type: String,
       trim: true,
@@ -108,7 +173,6 @@ const carInspectionSchema = new Schema(
     // --------------------------------------------------
     // RETURN INSPECTION CHARGES
     // --------------------------------------------------
-
     extraKilometers: {
       type: Number,
       min: 0,
@@ -148,7 +212,6 @@ const carInspectionSchema = new Schema(
     // --------------------------------------------------
     // STATUS & AUDIT
     // --------------------------------------------------
-
     status: {
       type: String,
       enum: ["finalized"],
@@ -171,21 +234,17 @@ const carInspectionSchema = new Schema(
 // ======================================================
 // DATABASE INDEXES
 // ======================================================
-
-// One issue and one return inspection per booking.
 carInspectionSchema.index(
   { businessId: 1, bookingId: 1, type: 1 },
   { unique: true }
 );
 
-// Car inspection history.
 carInspectionSchema.index({
   businessId: 1,
   carId: 1,
   inspectionDate: -1,
 });
 
-// Business inspection listing.
 carInspectionSchema.index({
   businessId: 1,
   inspectionDate: -1,
@@ -194,6 +253,5 @@ carInspectionSchema.index({
 // ======================================================
 // EXPORT MODEL
 // ======================================================
-
 export default mongoose.models.CarInspection ||
   mongoose.model("CarInspection", carInspectionSchema);

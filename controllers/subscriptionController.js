@@ -33,7 +33,9 @@ const formatSubscription = (subscription) => {
   return {
     ...item,
     id: String(item._id),
-    businessId: String(item.businessId),
+businessId: String(
+  item.businessId?._id || item.businessId || ""
+),
     daysRemaining,
     isLifetime: item.plan === "lifetime",
     isTrial: item.plan === "trial" && item.status === "trialing",

@@ -1,4 +1,3 @@
-
 import Joi from "joi";
 
 const requiredText = (label, max = 150) =>
@@ -52,11 +51,36 @@ const documentUrl = (label) =>
       "string.max": `${label} URL is too long.`,
     });
 
+// ---------- Ownership / Commission helpers ----------
+const ownershipType = Joi.string()
+  .trim()
+  .lowercase()
+  .valid("business_owned", "commission")
+  .messages({
+    "any.only": "Ownership type must be business_owned or commission.",
+  });
+
+const carOwnerSchema = Joi.object({
+  name: Joi.string().trim().max(150).allow("", null),
+  mobile: Joi.string().trim().max(20).allow("", null),
+  address: Joi.string().trim().max(300).allow("", null),
+})
+  .unknown(false)
+  .allow(null);
+
+const commissionSettingsSchema = Joi.object({
+  businessPercentage: Joi.number().min(0).max(100).default(25),
+  commissionType: Joi.string()
+    .valid("per_booking", "per_day")
+    .default("per_booking")
+    .optional(),
+})
+  .unknown(false)
+  .allow(null);
+
 const carFields = {
   name: requiredText("Car name", 150),
-
   brand: requiredText("Car brand", 100),
-
   model: requiredText("Car model", 100),
 
   year: Joi.number()
@@ -83,20 +107,11 @@ const carFields = {
     }),
 
   chassisNumber: optionalText("Chassis number", 100),
-
   engineNumber: optionalText("Engine number", 100),
-
   color: optionalText("Car color", 50),
 
   fuelType: Joi.string()
-    .valid(
-      "petrol",
-      "diesel",
-      "hybrid",
-      "electric",
-      "cng",
-      "other"
-    )
+    .valid("petrol", "diesel", "hybrid", "electric", "cng", "other")
     .messages({
       "any.only": "Please select a valid fuel type.",
     }),
@@ -119,44 +134,32 @@ const carFields = {
     }),
 
   dailyRent: nonNegativeNumber("Daily rent"),
-
   hourlyRent: nonNegativeNumber("Hourly rent"),
-  perKmRent: nonNegativeNumber("Per KM rent"),       // ← ADD
-perMileRent: nonNegativeNumber("Per Mile rent"),
+  perKmRent: nonNegativeNumber("Per KM rent"),
+  perMileRent: nonNegativeNumber("Per Mile rent"),
 
   registrationDocument: documentUrl("Registration document"),
-
   insuranceDocument: documentUrl("Insurance document"),
-
   tokenTaxDocument: documentUrl("Token tax document"),
 
   registrationExpiry: optionalDate("Registration expiry date"),
-
   insuranceExpiry: optionalDate("Insurance expiry date"),
-
   tokenTaxExpiry: optionalDate("Token tax expiry date"),
 
   odometer: nonNegativeNumber("Odometer"),
-
   nextServiceDate: optionalDate("Next service date"),
-
   nextOilChangeDate: optionalDate("Next oil change date"),
-
-  nextServiceOdometer: nonNegativeNumber(
-    "Next service odometer"
-  ).allow(null, ""),
-
-  nextOilChangeOdometer: nonNegativeNumber(
-    "Next oil change odometer"
-  ).allow(null, ""),
+  nextServiceOdometer: nonNegativeNumber("Next service odometer").allow(null, ""),
+  nextOilChangeOdometer: nonNegativeNumber("Next oil change odometer").allow(null, ""),
 
   statusReason: optionalText("Status reason", 500),
-
-  expectedRepairCompletionDate: optionalDate(
-    "Expected repair completion date"
-  ),
-
+  expectedRepairCompletionDate: optionalDate("Expected repair completion date"),
   notes: optionalText("Notes", 2000),
+
+  // ---------- Ownership / Commission (NEW) ----------
+  ownershipType,
+  carOwner: carOwnerSchema,
+  commissionSettings: commissionSettingsSchema,
 };
 
 export const createCarSchema = Joi.object({
@@ -170,7 +173,6 @@ export const createCarSchema = Joi.object({
   seatingCapacity: carFields.seatingCapacity.required(),
   dailyRent: carFields.dailyRent.required(),
 
-  // Allow status ONLY on create
   status: Joi.string()
     .trim()
     .lowercase()
@@ -180,6 +182,9 @@ export const createCarSchema = Joi.object({
       "any.only":
         "New cars can only be Available, Under Repair or Out of Service.",
     }),
+
+  // ownership defaults
+  ownershipType: ownershipType.default("business_owned"),
 })
   .unknown(false)
   .messages({
@@ -200,11 +205,7 @@ export const updateCarStatusSchema = Joi.object({
   status: Joi.string()
     .trim()
     .lowercase()
-    .valid(
-      "available",
-      "maintenance",
-      "out_of_service"
-    )
+    .valid("available", "maintenance", "out_of_service")
     .required()
     .messages({
       "any.required": "Please select a car status.",
@@ -235,8 +236,7 @@ export const updateCarStatusSchema = Joi.object({
   expectedRepairCompletionDate: optionalDate(
     "Expected repair completion date"
   ),
-})
-  .unknown(false);
+}).unknown(false);
 
 export const removeCarImageSchema = Joi.object({
   url: Joi.string()
@@ -248,8 +248,7 @@ export const removeCarImageSchema = Joi.object({
       "string.uri": "Please provide a valid image URL.",
       "any.required": "Image URL is required.",
     }),
-})
-  .unknown(false);
+}).unknown(false);
 
 export const carAvailabilitySchema = Joi.object({
   pickupDate: Joi.date()
@@ -267,8 +266,6 @@ export const carAvailabilitySchema = Joi.object({
     .messages({
       "any.required": "Return date is required.",
       "date.base": "Please enter a valid return date.",
-      "date.greater":
-        "Return date must be after pickup date.",
+      "date.greater": "Return date must be after pickup date.",
     }),
-})
-  .unknown(false);
+}).unknown(false);

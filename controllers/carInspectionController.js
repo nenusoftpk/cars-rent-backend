@@ -1,19 +1,27 @@
 import mongoose from "mongoose";
 import Booking from "../models/Booking.js";
 import Car from "../models/Car.js";
-import CarInspection from "../models/CarInspection.js";
+import CarInspection, { DEFAULT_CHECKLIST } from "../models/CarInspection.js";
 import { wrap, send, fail } from "../utils/http.js";
 import { scope, tenantOnly } from "../services/scope.js";
 import {
   uploadMultipleToCloudinary,
   deleteMultipleFromCloudinary,
 } from "../utils/cloudinaryUpload.js";
+import { finalizeCommissionLedger } from "../services/commissionService.js";
 
 // ======================================================
 // CONSTANTS
 // ======================================================
 
 const MAX_INSPECTION_IMAGES = 5;
+
+const ALLOWED_CHECKLIST_STATUS = new Set([
+  "ok",
+  "not_ok",
+  "damaged",
+  "missing",
+]);
 
 // ======================================================
 // HELPERS
@@ -22,23 +30,39 @@ const MAX_INSPECTION_IMAGES = 5;
 const money = (value) => Math.round((Number(value) || 0) * 100) / 100;
 const bookingFilter = (req) => scope(req, "Booking");
 const tenant = (req) => tenantOnly(req);
-const own = (req) => req.tenant.role === "employee" && req.tenant.dataScope === "own";
+const own = (req) =>
+  req.tenant.role === "employee" && req.tenant.dataScope === "own";
 const normalizeFuel = (fuel) =>
-  ({ empty: "Empty", quarter: "1/4", half: "1/2", three_quarters: "3/4", full: "Full" })[fuel] || fuel;
+  ({
+    empty: "Empty",
+    quarter: "1/4",
+    half: "1/2",
+    three_quarters: "3/4",
+    full: "Full",
+  })[String(fuel || "").toLowerCase()] || fuel;
 const validId = (id) => mongoose.isObjectIdOrHexString(id);
 
 async function getBooking(req, bookingId, session) {
   if (!validId(bookingId)) throw fail("Invalid booking ID.", 400);
-  const booking = await Booking.findOne({ _id: bookingId, ...bookingFilter(req) }).session(session || null);
+  const booking = await Booking.findOne({
+    _id: bookingId,
+    ...bookingFilter(req),
+  }).session(session || null);
   if (!booking) throw fail("Booking not found or access denied.", 404);
-  if (own(req) && String(booking.employeeId) !== String(req.tenant.userId)) {
+  if (
+    own(req) &&
+    String(booking.employeeId) !== String(req.tenant.userId)
+  ) {
     throw fail("You can only inspect your own bookings.", 403);
   }
   return booking;
 }
 
 async function getCar(req, carId, session) {
-  const car = await Car.findOne({ _id: carId, ...tenant(req) }).session(session || null);
+  const car = await Car.findOne({
+    _id: carId,
+    ...tenant(req),
+  }).session(session || null);
   if (!car) throw fail("Car not found in your business.", 404);
   return car;
 }
@@ -50,7 +74,10 @@ function history(booking, message, userId) {
 
 function serialize(inspection) {
   if (!inspection) return null;
-  const item = typeof inspection.toObject === "function" ? inspection.toObject() : inspection;
+  const item =
+    typeof inspection.toObject === "function"
+      ? inspection.toObject()
+      : inspection;
   return {
     ...item,
     id: String(item._id),
@@ -61,7 +88,10 @@ function serialize(inspection) {
 
 function ensureNotLegacy(booking, type) {
   if (booking[type === "issue" ? "issueInspection" : "returnInspection"]) {
-    throw fail("A historical inspection already exists for this booking. Migrate it before creating another.", 409);
+    throw fail(
+      "A historical inspection already exists for this booking. Migrate it before creating another.",
+      409
+    );
   }
 }
 
@@ -86,16 +116,62 @@ async function prepareInspectionPhotos(req) {
   }
 
   if (files.length > MAX_INSPECTION_IMAGES) {
-    throw fail(`Maximum ${MAX_INSPECTION_IMAGES} inspection photos are allowed.`, 400);
+    throw fail(
+      `Maximum ${MAX_INSPECTION_IMAGES} inspection photos are allowed.`,
+      400
+    );
   }
 
   const folder = `rent-a-car/${req.tenant.businessId}/inspections`;
-  const uploaded = await uploadMultipleToCloudinary(files, folder, "image", false);
+  const uploaded = await uploadMultipleToCloudinary(
+    files,
+    folder,
+    "image",
+    false
+  );
 
   return {
     urls: uploaded.map((u) => u.secure_url),
     publicIds: uploaded.map((u) => u.public_id),
   };
+}
+
+/**
+ * Normalize and validate the checklist that comes from the frontend.
+ * Ensures every item from DEFAULT_CHECKLIST is present and has a valid status.
+ */
+function normalizeChecklist(input) {
+  // Build a lookup from the incoming data
+  const incoming = new Map();
+
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (!item || typeof item !== "object") continue;
+      const key = String(item.key || "").trim();
+      if (!key) continue;
+
+      let status = String(item.status || "ok").toLowerCase();
+      if (!ALLOWED_CHECKLIST_STATUS.has(status)) status = "ok";
+
+      incoming.set(key, {
+        key,
+        label: String(item.label || key).trim().slice(0, 100),
+        status,
+        notes: String(item.notes || "").trim().slice(0, 300),
+      });
+    }
+  }
+
+  // Always return the full ordered list defined in the model
+  return DEFAULT_CHECKLIST.map((def) => {
+    const existing = incoming.get(def.key);
+    return {
+      key: def.key,
+      label: def.label,
+      status: existing?.status || "ok",
+      notes: existing?.notes || "",
+    };
+  });
 }
 
 // ======================================================
@@ -104,6 +180,14 @@ async function prepareInspectionPhotos(req) {
 
 async function inspectIssue(req) {
   const data = req.body;
+  // After const data = req.body;
+if (typeof data.checklist === "string") {
+  try {
+    data.checklist = JSON.parse(data.checklist);
+  } catch {
+    data.checklist = [];
+  }
+}
 
   // --------------------------------------------------
   // 1. PRE-CHECKS (before any Cloudinary upload)
@@ -115,7 +199,13 @@ async function inspectIssue(req) {
   }
   ensureNotLegacy(booking, "issue");
 
-  if (await CarInspection.exists({ ...tenant(req), bookingId: booking._id, type: "issue" })) {
+  if (
+    await CarInspection.exists({
+      ...tenant(req),
+      bookingId: booking._id,
+      type: "issue",
+    })
+  ) {
     throw fail("This booking already has an issue inspection.", 409);
   }
 
@@ -133,7 +223,10 @@ async function inspectIssue(req) {
   if (other) throw fail("This car is already on rent.", 409);
 
   if (Number(data.meterReading) < Number(car.odometer || 0)) {
-    throw fail("Issue meter cannot be lower than the car's recorded meter.", 400);
+    throw fail(
+      "Issue meter cannot be lower than the car's recorded meter.",
+      400
+    );
   }
 
   // --------------------------------------------------
@@ -160,13 +253,21 @@ async function inspectIssue(req) {
         throw fail("Only reserved bookings can be issued.", 409);
       }
 
-      if (await CarInspection.exists({ ...tenant(req), bookingId: bookingTx._id, type: "issue" }).session(session)) {
+      if (
+        await CarInspection.exists({
+          ...tenant(req),
+          bookingId: bookingTx._id,
+          type: "issue",
+        }).session(session)
+      ) {
         throw fail("This booking already has an issue inspection.", 409);
       }
 
       const carTx = await getCar(req, bookingTx.carId, session);
 
       const now = new Date();
+      const checklist = normalizeChecklist(data.checklist);
+
       const [inspection] = await CarInspection.create(
         [
           {
@@ -178,6 +279,7 @@ async function inspectIssue(req) {
             meterReading: data.meterReading,
             fuelLevel: normalizeFuel(data.fuelLevel),
             condition: data.condition || "good",
+            checklist,
             photos: photoData.urls,
             photoPublicIds: photoData.publicIds,
             damageNotes: data.damageNotes || "",
@@ -208,7 +310,11 @@ async function inspectIssue(req) {
   } catch (error) {
     // Clean up Cloudinary if transaction failed
     if (uploadedPublicIds.length > 0) {
-      await deleteMultipleFromCloudinary(uploadedPublicIds, "image", "upload");
+      await deleteMultipleFromCloudinary(
+        uploadedPublicIds,
+        "image",
+        "upload"
+      );
     }
     throw error;
   }
@@ -220,6 +326,14 @@ async function inspectIssue(req) {
 
 async function inspectReturn(req) {
   const data = req.body;
+  // After const data = req.body;
+if (typeof data.checklist === "string") {
+  try {
+    data.checklist = JSON.parse(data.checklist);
+  } catch {
+    data.checklist = [];
+  }
+}
 
   // --------------------------------------------------
   // 1. PRE-CHECKS (before any Cloudinary upload)
@@ -231,7 +345,13 @@ async function inspectReturn(req) {
   }
   ensureNotLegacy(booking, "return");
 
-  if (await CarInspection.exists({ ...tenant(req), bookingId: booking._id, type: "return" })) {
+  if (
+    await CarInspection.exists({
+      ...tenant(req),
+      bookingId: booking._id,
+      type: "return",
+    })
+  ) {
     throw fail("This booking already has a return inspection.", 409);
   }
 
@@ -241,7 +361,10 @@ async function inspectReturn(req) {
     type: "issue",
   });
   if (!issue) {
-    throw fail("Issue inspection is missing. Migrate historical inspections first.", 409);
+    throw fail(
+      "Issue inspection is missing. Migrate historical inspections first.",
+      409
+    );
   }
 
   const car = await getCar(req, booking.carId);
@@ -272,7 +395,13 @@ async function inspectReturn(req) {
         throw fail("Only active rentals can be returned.", 409);
       }
 
-      if (await CarInspection.exists({ ...tenant(req), bookingId: bookingTx._id, type: "return" }).session(session)) {
+      if (
+        await CarInspection.exists({
+          ...tenant(req),
+          bookingId: bookingTx._id,
+          type: "return",
+        }).session(session)
+      ) {
         throw fail("This booking already has a return inspection.", 409);
       }
 
@@ -282,28 +411,49 @@ async function inspectReturn(req) {
         type: "issue",
       }).session(session);
       if (!issueTx) {
-        throw fail("Issue inspection is missing. Migrate historical inspections first.", 409);
+        throw fail(
+          "Issue inspection is missing. Migrate historical inspections first.",
+          409
+        );
       }
 
       const carTx = await getCar(req, bookingTx.carId, session);
 
       const now = new Date();
-      const distanceTravelled = Number(data.meterReading) - Number(issueTx.meterReading);
-      const lateMs = Math.max(0, now.getTime() - new Date(bookingTx.returnDate).getTime());
+      const distanceTravelled =
+        Number(data.meterReading) - Number(issueTx.meterReading);
+      const lateMs = Math.max(
+        0,
+        now.getTime() - new Date(bookingTx.returnDate).getTime()
+      );
       const lateHours = Math.ceil(lateMs / 3600000);
       const lateDays = Math.ceil(lateMs / 86400000);
       const computedLate = lateMs
-        ? money((bookingTx.rentType === "hourly" ? lateHours : lateDays) * Number(bookingTx.rentRate || 0))
+        ? money(
+            (bookingTx.rentType === "hourly" ? lateHours : lateDays) *
+              Number(bookingTx.rentRate || 0)
+          )
         : 0;
-      const lateCharges = data.lateCharges === undefined ? computedLate : money(data.lateCharges);
+      const lateCharges =
+        data.lateCharges === undefined
+          ? computedLate
+          : money(data.lateCharges);
 
       const charges = {
-        extraKmCharges: money(data.extraKmCharges ?? bookingTx.extraKmCharges),
-        extraDayCharges: money(data.extraDayCharges ?? bookingTx.extraDayCharges),
+        extraKmCharges: money(
+          data.extraKmCharges ?? bookingTx.extraKmCharges
+        ),
+        extraDayCharges: money(
+          data.extraDayCharges ?? bookingTx.extraDayCharges
+        ),
         lateCharges,
-        damageCharges: money(data.damageCharges ?? bookingTx.damageCharges),
+        damageCharges: money(
+          data.damageCharges ?? bookingTx.damageCharges
+        ),
         fuelCharges: money(data.fuelCharges ?? bookingTx.fuelCharges),
       };
+
+      const checklist = normalizeChecklist(data.checklist);
 
       const [inspection] = await CarInspection.create(
         [
@@ -316,6 +466,7 @@ async function inspectReturn(req) {
             meterReading: data.meterReading,
             fuelLevel: normalizeFuel(data.fuelLevel),
             condition: data.condition || "good",
+            checklist,
             photos: photoData.urls,
             photoPublicIds: photoData.publicIds,
             damageNotes: data.damageNotes || "",
@@ -340,22 +491,37 @@ async function inspectReturn(req) {
             Number(bookingTx.damageCharges || 0) +
             Number(bookingTx.fuelCharges || 0) +
             Number(bookingTx.otherCharges || 0) +
-            (bookingTx.charges || []).reduce((sum, item) => sum + Number(item.amount || 0), 0) -
+            (bookingTx.charges || []).reduce(
+              (sum, item) => sum + Number(item.amount || 0),
+              0
+            ) -
             Number(bookingTx.discount || 0)
         )
       );
       bookingTx.status = "completed";
       bookingTx.actualReturnDate = now;
       bookingTx.receivedBackBy = req.tenant.userId;
-      history(bookingTx, `Car returned (${distanceTravelled} km travelled)`, req.tenant.userId);
+      history(
+        bookingTx,
+        `Car returned (${distanceTravelled} km travelled)`,
+        req.tenant.userId
+      );
 
-      carTx.odometer = Math.max(Number(carTx.odometer || 0), Number(data.meterReading));
+      carTx.odometer = Math.max(
+        Number(carTx.odometer || 0),
+        Number(data.meterReading)
+      );
 
       if (data.markUnderRepair) {
         carTx.status = "maintenance";
-        carTx.statusReason = data.repairReason;
-        if (data.expectedRepairCompletionDate && carTx.schema.path("expectedRepairCompletionDate")) {
-          carTx.expectedRepairCompletionDate = new Date(data.expectedRepairCompletionDate);
+        carTx.statusReason = data.repairReason || "";
+        if (
+          data.expectedRepairCompletionDate &&
+          carTx.schema.path("expectedRepairCompletionDate")
+        ) {
+          carTx.expectedRepairCompletionDate = new Date(
+            data.expectedRepairCompletionDate
+          );
         }
       } else if (carTx.status !== "out_of_service") {
         const futureBooking = await Booking.exists({
@@ -372,6 +538,25 @@ async function inspectReturn(req) {
       await bookingTx.save({ session });
       await carTx.save({ session });
 
+      // --------------------------------------------------
+      // Finalize commission ledger (idempotent)
+      // Only creates a record for commission cars
+      // --------------------------------------------------
+      let commissionLedger = null;
+      try {
+        commissionLedger = await finalizeCommissionLedger(
+          req,
+          bookingTx,
+          session
+        );
+      } catch (err) {
+        // Log but do not fail the whole return if commission calculation has an issue
+        console.error(
+          "Commission ledger finalization failed:",
+          err?.message || err
+        );
+      }
+
       return {
         bookingId: String(bookingTx._id),
         status: bookingTx.status,
@@ -381,11 +566,23 @@ async function inspectReturn(req) {
         lateCharges,
         totalAmount: bookingTx.totalAmount,
         returnInfo: serialize(inspection),
+        commissionLedger: commissionLedger
+          ? {
+              id: String(commissionLedger._id),
+              ownerShare: commissionLedger.ownerShare,
+              businessShare: commissionLedger.businessShare,
+              status: commissionLedger.status,
+            }
+          : null,
       };
     });
   } catch (error) {
     if (uploadedPublicIds.length > 0) {
-      await deleteMultipleFromCloudinary(uploadedPublicIds, "image", "upload");
+      await deleteMultipleFromCloudinary(
+        uploadedPublicIds,
+        "image",
+        "upload"
+      );
     }
     throw error;
   }
@@ -409,7 +606,10 @@ export const createInspection = wrap(async () => {
 
 export const getBookingInspections = wrap(async (req, res) => {
   const booking = await getBooking(req, req.params.bookingId);
-  const inspections = await CarInspection.find({ ...tenant(req), bookingId: booking._id }).lean();
+  const inspections = await CarInspection.find({
+    ...tenant(req),
+    bookingId: booking._id,
+  }).lean();
   const issue = inspections.find((i) => i.type === "issue");
   const returned = inspections.find((i) => i.type === "return");
   send(res, {
@@ -417,7 +617,10 @@ export const getBookingInspections = wrap(async (req, res) => {
     status: booking.status,
     issue: serialize(issue),
     returnInfo: serialize(returned),
-    distanceTravelled: issue && returned ? returned.meterReading - issue.meterReading : null,
+    distanceTravelled:
+      issue && returned
+        ? returned.meterReading - issue.meterReading
+        : null,
   });
 });
 
@@ -433,7 +636,10 @@ export const getInspection = wrap(async (req, res) => {
 });
 
 export const getInspectionById = wrap(async (req, res) => {
-  const inspection = await CarInspection.findOne({ ...tenant(req), _id: req.params.id }).lean();
+  const inspection = await CarInspection.findOne({
+    ...tenant(req),
+    _id: req.params.id,
+  }).lean();
   if (!inspection) throw fail("Inspection not found.", 404);
   await getBooking(req, inspection.bookingId);
   send(res, serialize(inspection));
@@ -451,7 +657,10 @@ export const listInspections = wrap(async (req, res) => {
     .select("_id employeeId")
     .lean();
   const ids = allowedBookings
-    .filter((b) => !own(req) || String(b.employeeId) === String(req.tenant.userId))
+    .filter(
+      (b) =>
+        !own(req) || String(b.employeeId) === String(req.tenant.userId)
+    )
     .map((b) => b._id);
   const filter = {
     ...tenant(req),
@@ -475,18 +684,40 @@ export const listInspections = wrap(async (req, res) => {
   ]);
   send(res, {
     items: items.map(serialize),
-    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+    },
   });
 });
 
 export const getInspectionStats = wrap(async (req, res) => {
-  const bookings = await Booking.find(bookingFilter(req)).select("_id employeeId").lean();
+  const bookings = await Booking.find(bookingFilter(req))
+    .select("_id employeeId")
+    .lean();
   const ids = bookings
-    .filter((b) => !own(req) || String(b.employeeId) === String(req.tenant.userId))
+    .filter(
+      (b) =>
+        !own(req) || String(b.employeeId) === String(req.tenant.userId)
+    )
     .map((b) => b._id);
   const [issued, returned] = await Promise.all([
-    CarInspection.countDocuments({ ...tenant(req), bookingId: { $in: ids }, type: "issue" }),
-    CarInspection.countDocuments({ ...tenant(req), bookingId: { $in: ids }, type: "return" }),
+    CarInspection.countDocuments({
+      ...tenant(req),
+      bookingId: { $in: ids },
+      type: "issue",
+    }),
+    CarInspection.countDocuments({
+      ...tenant(req),
+      bookingId: { $in: ids },
+      type: "return",
+    }),
   ]);
-  send(res, { issued, returned, pendingReturn: Math.max(0, issued - returned) });
+  send(res, {
+    issued,
+    returned,
+    pendingReturn: Math.max(0, issued - returned),
+  });
 });

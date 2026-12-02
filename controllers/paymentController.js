@@ -596,6 +596,8 @@ export const bookingPayments = wrap(async (req, res) => {
 // PAYMENT STATS
 // ======================================================
 
+// Replace the existing paymentStats function with this:
+
 export const paymentStats = wrap(async (req, res) => {
   const filter = await accessibleFilter(req, {
     status: "completed",
@@ -603,10 +605,27 @@ export const paymentStats = wrap(async (req, res) => {
   });
 
   const records = await Payment.find(filter)
-    .select("amount type status")
+    .select("amount type status method")
     .lean();
 
-  const t = totalsFor(records);
+  const t = totalsFor(records); // existing helper (rental / security totals)
+
+  // ---- NEW: split rental income by cash vs bank/online ----
+  let cashReceived = 0;
+  let bankReceived = 0; // bank + jazzcash + easypaisa + card + other
+
+  for (const payment of records) {
+    if (payment.status !== "completed") continue;
+    if (!rentalTypes.has(payment.type)) continue; // only advance / rental / final
+
+    const value = cents(payment.amount);
+    if (payment.method === "cash") {
+      cashReceived += value;
+    } else {
+      // bank, jazzcash, easypaisa, card, other
+      bankReceived += value;
+    }
+  }
 
   send(
     res,
@@ -615,6 +634,10 @@ export const paymentStats = wrap(async (req, res) => {
       rentalReceived: money(t.rentalReceived),
       rentalRefunded: money(t.rentalRefunded),
       netRentalReceived: money(t.rentalReceived - t.rentalRefunded),
+      // NEW fields
+      cashReceived: money(cashReceived),
+      bankReceived: money(bankReceived),
+      // keep existing security fields if you still use them
       securityReceived: money(t.securityReceived),
       securityRefunded: money(t.securityRefunded),
       securityHeldBeforeDeductions: money(

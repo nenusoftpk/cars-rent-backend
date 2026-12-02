@@ -1,4 +1,3 @@
-
 import mongoose from "mongoose";
 
 const { Schema } = mongoose;
@@ -11,6 +10,52 @@ const carSchema = new Schema(
       required: true,
       index: true,
       immutable: true,
+    },
+
+    ownershipType: {
+      type: String,
+      enum: ["business_owned", "commission"],
+      default: "business_owned",
+      index: true,
+    },
+
+    // Details of the actual car owner
+    carOwner: {
+      name: {
+        type: String,
+        trim: true,
+        maxlength: 150,
+        default: "",
+      },
+      mobile: {
+        type: String,
+        trim: true,
+        maxlength: 20,
+        default: "",
+      },
+      address: {
+        type: String,
+        trim: true,
+        maxlength: 300,
+        default: "",
+      },
+    },
+
+    // Commission configuration
+    commissionSettings: {
+      businessPercentage: {
+        type: Number,
+        min: 0,
+        max: 100,
+        default: 25,
+      },
+      // per_booking = calculate once for the whole booking
+      // per_day     = calculate per rental day then sum
+      commissionType: {
+        type: String,
+        enum: ["per_booking", "per_day"],
+        default: "per_booking",
+      },
     },
 
     name: {
@@ -110,7 +155,6 @@ const carSchema = new Schema(
       min: 0,
       default: 0,
     },
-    // Add these inside carSchema
 
     perKmRent: {
       type: Number,
@@ -272,6 +316,7 @@ carSchema.index({ businessId: 1, tokenTaxExpiry: 1 });
 carSchema.index({ businessId: 1, registrationExpiry: 1 });
 carSchema.index({ businessId: 1, nextServiceDate: 1 });
 carSchema.index({ businessId: 1, nextOilChangeDate: 1 });
+carSchema.index({ businessId: 1, ownershipType: 1 });
 
 carSchema.virtual("id").get(function () {
   return this._id?.toString();

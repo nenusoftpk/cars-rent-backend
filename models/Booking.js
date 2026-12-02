@@ -1,4 +1,3 @@
-
 import mongoose from "mongoose";
 
 const { Schema } = mongoose;
@@ -66,6 +65,63 @@ const bookingSchema = new Schema(
       index: true,
     },
 
+    // --------------------------------------------------
+    // Commission agreement snapshot
+    // Captured at booking creation / car change
+    // Never change after the booking is completed
+    // --------------------------------------------------
+    commissionSnapshot: {
+      ownershipType: {
+        type: String,
+        enum: ["business_owned", "commission"],
+        default: "business_owned",
+      },
+
+      carOwner: {
+        name: {
+          type: String,
+          trim: true,
+          default: "",
+        },
+        mobile: {
+          type: String,
+          trim: true,
+          default: "",
+        },
+        address: {
+          type: String,
+          trim: true,
+          default: "",
+        },
+      },
+
+      businessPercentage: {
+        type: Number,
+        min: 0,
+        max: 100,
+        default: 0,
+      },
+
+      ownerPercentage: {
+        type: Number,
+        min: 0,
+        max: 100,
+        default: 100,
+      },
+
+      // per_booking | per_day
+      commissionType: {
+        type: String,
+        enum: ["per_booking", "per_day"],
+        default: "per_booking",
+      },
+
+      snapshotAt: {
+        type: Date,
+        default: null,
+      },
+    },
+
     // Booking Numbers
     bookingNumber: {
       type: String,
@@ -97,6 +153,7 @@ const bookingSchema = new Schema(
       ref: "Driver",
       default: null,
     },
+
     driverPaymentType: {
       type: String,
       enum: ["fixed", "percentage"],
@@ -246,7 +303,6 @@ const bookingSchema = new Schema(
             required: true,
             trim: true,
           },
-
           amount: {
             type: Number,
             required: true,
@@ -321,13 +377,11 @@ const bookingSchema = new Schema(
 
     // Legacy embedded inspections are READ-ONLY compatibility fields.
     // New inspections live exclusively in CarInspection. Do not write these fields.
-    // Car Issue
     issueInspection: {
       type: inspectionSchema,
       default: undefined,
     },
 
-    // Car Return
     returnInspection: {
       type: inspectionSchema,
       default: undefined,
@@ -396,12 +450,10 @@ const bookingSchema = new Schema(
             type: String,
             required: true,
           },
-
           at: {
             type: Date,
             default: Date.now,
           },
-
           by: {
             type: Schema.Types.ObjectId,
             ref: "User",

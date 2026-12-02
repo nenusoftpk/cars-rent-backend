@@ -28,7 +28,12 @@ import {
 const MAX_IMAGES = 5;
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
 
-const ALLOWED_DOCUMENT_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+const ALLOWED_DOCUMENT_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "application/pdf",
+];
 
 const ALLOWED_IMAGE_TYPES = [
   "image/jpeg",
@@ -49,6 +54,8 @@ const ALL_STATUSES = [
   "maintenance",
   "out_of_service",
 ];
+
+const OWNERSHIP_TYPES = ["business_owned", "commission"];
 
 const EDITABLE_FIELDS = [
   "name",
@@ -80,6 +87,11 @@ const EDITABLE_FIELDS = [
   "statusReason",
   "expectedRepairCompletionDate",
   "notes",
+
+  // Commission ownership
+  "ownershipType",
+  "carOwner",
+  "commissionSettings",
 ];
 
 const FIELD_ALIASES = {
@@ -112,8 +124,11 @@ const SORT_FIELDS = [
   "year",
   "dailyRent",
   "hourlyRent",
+  "perKmRent",
+  "perMileRent",
   "odometer",
   "status",
+  "ownershipType",
 ];
 
 // ======================================================
@@ -184,18 +199,134 @@ const carFilter = (req, id) => ({
 const getCarOrFail = async (req) => {
   validateId(req.params.id);
 
-  const car = await Car.findOne(
-    carFilter(req, req.params.id)
-  );
+  const car = await Car.findOne(carFilter(req, req.params.id));
 
   if (!car) {
-    throw fail(
-      "Car not found or access denied.",
-      404
-    );
+    throw fail("Car not found or access denied.", 404);
   }
 
   return car;
+};
+
+// ------------------------------------------------------
+// Commission / Ownership helpers
+// ------------------------------------------------------
+
+const normalizeOwnershipType = (value) => {
+  const type = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+
+  if (type === "business" || type === "owned" || type === "businessowned") {
+    return "business_owned";
+  }
+  if (type === "commission" || type === "owner" || type === "third_party") {
+    return "commission";
+  }
+  return type;
+};
+
+const normalizeCarOwner = (owner = {}) => {
+  if (!owner || typeof owner !== "object") {
+    return { name: "", mobile: "", address: "" };
+  }
+
+  return {
+    name: String(owner.name || "").trim().slice(0, 150),
+    mobile: String(owner.mobile || "").trim().slice(0, 20),
+    address: String(owner.address || "").trim().slice(0, 300),
+  };
+};
+
+const normalizeCommissionSettings = (settings = {}) => {
+  if (!settings || typeof settings !== "object") {
+    return { businessPercentage: 25 };
+  }
+
+  let percentage = Number(settings.businessPercentage);
+
+  if (!Number.isFinite(percentage)) {
+    percentage = 25;
+  }
+
+  // Clamp to 0–100
+  percentage = Math.max(0, Math.min(100, percentage));
+
+  return {
+    businessPercentage: percentage,
+  };
+};
+
+/**
+ * Validates ownership + commission data after merging request body
+ * with the existing car (for updates). Throws fail() on invalid data.
+ */
+const validateOwnershipData = (data, isCreate = false) => {
+  const ownershipType =
+    data.ownershipType !== undefined
+      ? normalizeOwnershipType(data.ownershipType)
+      : isCreate
+        ? "business_owned"
+        : undefined;
+
+  if (ownershipType !== undefined && !OWNERSHIP_TYPES.includes(ownershipType)) {
+    throw fail(
+      "Ownership type must be business_owned or commission.",
+      400
+    );
+  }
+
+  // When creating or explicitly setting to commission
+  if (ownershipType === "commission") {
+    const owner = normalizeCarOwner(data.carOwner);
+
+    if (!owner.name || owner.name.length < 2) {
+      throw fail(
+        "Car owner name is required for commission-based cars.",
+        400
+      );
+    }
+
+    if (!owner.mobile || owner.mobile.length < 7) {
+      throw fail(
+        "Car owner mobile number is required for commission-based cars.",
+        400
+      );
+    }
+
+    data.carOwner = owner;
+    data.commissionSettings = normalizeCommissionSettings(
+      data.commissionSettings
+    );
+  }
+
+  // When switching to business_owned we clear owner details
+  if (ownershipType === "business_owned") {
+    data.carOwner = { name: "", mobile: "", address: "" };
+    data.commissionSettings = { businessPercentage: 25 };
+  }
+
+  // If only commissionSettings is being patched on an existing commission car
+  if (
+    ownershipType === undefined &&
+    data.commissionSettings !== undefined
+  ) {
+    data.commissionSettings = normalizeCommissionSettings(
+      data.commissionSettings
+    );
+  }
+
+  // If only carOwner is being patched
+  if (ownershipType === undefined && data.carOwner !== undefined) {
+    data.carOwner = normalizeCarOwner(data.carOwner);
+  }
+
+  if (ownershipType !== undefined) {
+    data.ownershipType = ownershipType;
+  }
+
+  return data;
 };
 
 const pickCarData = (body = {}) => {
@@ -213,10 +344,24 @@ const pickCarData = (body = {}) => {
     }
   }
 
+  // Nested objects can also arrive as flat fields from some frontends
+  if (body.ownerName !== undefined || body.ownerMobile !== undefined || body.ownerAddress !== undefined) {
+    data.carOwner = {
+      name: body.ownerName ?? body.carOwner?.name ?? "",
+      mobile: body.ownerMobile ?? body.carOwner?.mobile ?? "",
+      address: body.ownerAddress ?? body.carOwner?.address ?? "",
+    };
+  }
+
+  if (body.businessPercentage !== undefined) {
+    data.commissionSettings = {
+      ...(data.commissionSettings || {}),
+      businessPercentage: body.businessPercentage,
+    };
+  }
+
   if (data.numberPlate !== undefined) {
-    data.numberPlate = String(data.numberPlate)
-      .trim()
-      .toUpperCase();
+    data.numberPlate = String(data.numberPlate).trim().toUpperCase();
   }
 
   if (data.fuelType !== undefined) {
@@ -224,9 +369,7 @@ const pickCarData = (body = {}) => {
   }
 
   if (data.transmission !== undefined) {
-    data.transmission = normalizeTransmission(
-      data.transmission
-    );
+    data.transmission = normalizeTransmission(data.transmission);
   }
 
   const numericFields = [
@@ -234,7 +377,7 @@ const pickCarData = (body = {}) => {
     "seatingCapacity",
     "dailyRent",
     "hourlyRent",
-    "perKmRent",          // ← ADD
+    "perKmRent",
     "perMileRent",
     "odometer",
     "nextServiceOdometer",
@@ -275,11 +418,7 @@ const pickCarData = (body = {}) => {
   return data;
 };
 
-const ensureUniquePlate = async (
-  req,
-  numberPlate,
-  excludeId = null
-) => {
+const ensureUniquePlate = async (req, numberPlate, excludeId = null) => {
   if (numberPlate === undefined) return;
 
   if (!numberPlate) {
@@ -298,10 +437,7 @@ const ensureUniquePlate = async (
   const exists = await Car.exists(filter);
 
   if (exists) {
-    throw fail(
-      "A car with this number plate already exists.",
-      409
-    );
+    throw fail("A car with this number plate already exists.", 409);
   }
 };
 
@@ -321,27 +457,26 @@ const checkImageFile = (file) => {
   }
 
   if (!ALLOWED_IMAGE_TYPES.includes(file.mimetype)) {
-    throw fail(
-      "Only JPG, PNG and WEBP images are allowed.",
-      400
-    );
+    throw fail("Only JPG, PNG and WEBP images are allowed.", 400);
   }
 
   if (file.size > MAX_IMAGE_SIZE) {
-    throw fail(
-      "Each image must be 5 MB or smaller.",
-      400
-    );
+    throw fail("Each image must be 5 MB or smaller.", 400);
   }
 };
 
-const uploadFile = async (
-  file,
-  req,
-  folder = "cars"
-) => {
+const uploadFile = async (file, req, folder = "cars") => {
   if (folder === "car-documents") {
-    if (!file?.buffer || !ALLOWED_DOCUMENT_TYPES.includes(file.mimetype) || file.size > MAX_IMAGE_SIZE) throw fail("Only JPG, PNG, WEBP or PDF documents up to 5 MB are allowed.", 400);
+    if (
+      !file?.buffer ||
+      !ALLOWED_DOCUMENT_TYPES.includes(file.mimetype) ||
+      file.size > MAX_IMAGE_SIZE
+    ) {
+      throw fail(
+        "Only JPG, PNG, WEBP or PDF documents up to 5 MB are allowed.",
+        400
+      );
+    }
   } else {
     checkImageFile(file);
   }
@@ -351,7 +486,9 @@ const uploadFile = async (
   const result = await uploadToCloudinary(
     file.buffer,
     path,
-    folder === "car-documents" && file.mimetype === "application/pdf" ? "raw" : "image",
+    folder === "car-documents" && file.mimetype === "application/pdf"
+      ? "raw"
+      : "image",
     false
   );
 
@@ -371,12 +508,10 @@ const canViewFinancials = (req) => {
 
   return (
     Array.isArray(permissions) &&
-    (
-      permissions.includes("reports.view") ||
+    (permissions.includes("reports.view") ||
       permissions.includes("reports:view") ||
       permissions.includes("payments.view") ||
-      permissions.includes("payments:view")
-    )
+      permissions.includes("payments:view"))
   );
 };
 
@@ -385,13 +520,18 @@ const canViewFinancials = (req) => {
 // ======================================================
 
 const formatCar = (car, extra = {}) => {
-  const c = car?.toObject
-    ? car.toObject()
-    : { ...car };
+  const c = car?.toObject ? car.toObject() : { ...car };
 
-  const images = Array.isArray(c.images)
-    ? c.images
-    : [];
+  const images = Array.isArray(c.images) ? c.images : [];
+
+  const ownershipType = c.ownershipType || "business_owned";
+  const businessPercentage = toNumber(
+    c.commissionSettings?.businessPercentage ?? 25
+  );
+  const ownerPercentage =
+    ownershipType === "commission"
+      ? roundMoney(100 - businessPercentage)
+      : 0;
 
   return {
     ...c,
@@ -401,43 +541,57 @@ const formatCar = (car, extra = {}) => {
     plate: c.numberPlate || "",
 
     fuel: c.fuelType
-      ? c.fuelType.charAt(0).toUpperCase() +
-      c.fuelType.slice(1)
+      ? c.fuelType.charAt(0).toUpperCase() + c.fuelType.slice(1)
       : "Petrol",
 
     transmission: c.transmission
-      ? c.transmission.charAt(0).toUpperCase() +
-      c.transmission.slice(1)
+      ? c.transmission.charAt(0).toUpperCase() + c.transmission.slice(1)
       : "Manual",
 
     seats: c.seatingCapacity || 0,
 
     dailyRate: toNumber(c.dailyRent),
-
     hourlyRate: toNumber(c.hourlyRent),
-    perKmRate: toNumber(c.perKmRent),     // ← ADD
-    perMileRate: toNumber(c.perMileRent), // ← ADD
+    perKmRate: toNumber(c.perKmRent),
+    perMileRate: toNumber(c.perMileRent),
 
     image: images[0] || "",
-
     images,
 
     registrationDoc: c.registrationDocument || "",
-
     insuranceDoc: c.insuranceDocument || "",
-
     tokenExpiry: c.tokenTaxExpiry || null,
 
     status: displayStatus(c.status),
-
     manualStatus: displayStatus(c.status),
-
     rawStatus: c.status,
 
     nextServiceDate: c.nextServiceDate || null,
-
     nextOilChangeDate: c.nextOilChangeDate || null,
     expectedRepairCompletionDate: c.expectedRepairCompletionDate || null,
+
+    // ---------- Commission ownership (frontend-friendly) ----------
+    ownershipType,
+    isCommission: ownershipType === "commission",
+
+    carOwner: {
+      name: c.carOwner?.name || "",
+      mobile: c.carOwner?.mobile || "",
+      address: c.carOwner?.address || "",
+    },
+
+    commissionSettings: {
+      businessPercentage,
+      // ownerPercentage is always derived – never stored
+      ownerPercentage,
+    },
+
+    // Convenience top-level fields (many frontends prefer flat keys)
+    ownerName: c.carOwner?.name || "",
+    ownerMobile: c.carOwner?.mobile || "",
+    ownerAddress: c.carOwner?.address || "",
+    businessPercentage,
+    ownerPercentage,
 
     ...extra,
   };
@@ -447,10 +601,7 @@ const formatCar = (car, extra = {}) => {
 // CAR FINANCIALS
 // ======================================================
 
-const calculateCarFinancials = async (
-  req,
-  carId
-) => {
+const calculateCarFinancials = async (req, carId) => {
   const tenant = tenantOnly(req);
 
   const bookings = await Booking.find({
@@ -458,17 +609,15 @@ const calculateCarFinancials = async (
     carId,
   }).lean();
 
-  const bookingIds = bookings.map(
-    (booking) => booking._id
-  );
+  const bookingIds = bookings.map((booking) => booking._id);
 
   const [payments, expenses] = await Promise.all([
     bookingIds.length
       ? Payment.find({
-        ...tenant,
-        bookingId: { $in: bookingIds },
-        status: "completed",
-      }).lean()
+          ...tenant,
+          bookingId: { $in: bookingIds },
+          status: "completed",
+        }).lean()
       : [],
 
     Expense.find({
@@ -480,8 +629,7 @@ const calculateCarFinancials = async (
   let totalReceived = 0;
 
   for (const payment of payments) {
-    const type = String(payment.type || "")
-      .toLowerCase();
+    const type = String(payment.type || "").toLowerCase();
 
     if (type === "refund") {
       totalReceived -= toNumber(payment.amount);
@@ -498,13 +646,21 @@ const calculateCarFinancials = async (
   }
 
   const totalExpenses = expenses.reduce(
-    (sum, expense) =>
-      sum + toNumber(expense.amount),
+    (sum, expense) => sum + toNumber(expense.amount),
     0
   );
 
   const totalIncome = roundMoney(totalReceived);
   const expensesTotal = roundMoney(totalExpenses);
+
+  // Basic earned rental income from bookings (totalAmount of non-cancelled)
+  let earnedRentalIncome = 0;
+  for (const b of bookings) {
+    if (b.status !== "cancelled") {
+      earnedRentalIncome += toNumber(b.totalAmount);
+    }
+  }
+  earnedRentalIncome = roundMoney(earnedRentalIncome);
 
   return {
     bookings,
@@ -512,14 +668,18 @@ const calculateCarFinancials = async (
 
     totalBookings: bookings.length,
 
+    // Cash received from customers (excludes security deposits)
     totalIncome,
     totalReceived: totalIncome,
 
+    // Sum of all expenses linked to this car
     totalExpenses: expensesTotal,
 
-    netCashFlow: roundMoney(
-      totalIncome - expensesTotal
-    ),
+    // Simple cash-flow view
+    netCashFlow: roundMoney(totalIncome - expensesTotal),
+
+    // Earned rental revenue (booking totals, independent of payments)
+    earnedRentalIncome,
 
     paymentCount: payments.length,
     expenseCount: expenses.length,
@@ -547,12 +707,11 @@ export const listCars = wrap(async (req, res) => {
     transmission,
     minRent,
     maxRent,
+    ownershipType,
   } = req.query;
 
   if (search) {
-    const regex = escapeRegex(
-      String(search).trim().slice(0, 80)
-    );
+    const regex = escapeRegex(String(search).trim().slice(0, 80));
 
     filter.$or = SEARCH_FIELDS.map((field) => ({
       [field]: {
@@ -587,39 +746,37 @@ export const listCars = wrap(async (req, res) => {
   }
 
   if (fuel || fuelType) {
-    filter.fuelType = normalizeFuel(
-      fuelType || fuel
-    );
+    filter.fuelType = normalizeFuel(fuelType || fuel);
   }
 
   if (transmission) {
-    filter.transmission =
-      normalizeTransmission(transmission);
+    filter.transmission = normalizeTransmission(transmission);
   }
 
-  if (
-    minRent !== undefined ||
-    maxRent !== undefined
-  ) {
+  if (ownershipType) {
+    const normalized = normalizeOwnershipType(ownershipType);
+    if (!OWNERSHIP_TYPES.includes(normalized)) {
+      throw fail("Invalid ownership type.", 400);
+    }
+    filter.ownershipType = normalized;
+  }
+
+  if (minRent !== undefined || maxRent !== undefined) {
     filter.dailyRent = {};
 
     if (minRent !== undefined) {
       const min = Number(minRent);
-
       if (!Number.isFinite(min) || min < 0) {
         throw fail("Invalid minimum rent.", 400);
       }
-
       filter.dailyRent.$gte = min;
     }
 
     if (maxRent !== undefined) {
       const max = Number(maxRent);
-
       if (!Number.isFinite(max) || max < 0) {
         throw fail("Invalid maximum rent.", 400);
       }
-
       filter.dailyRent.$lte = max;
     }
   }
@@ -629,18 +786,11 @@ export const listCars = wrap(async (req, res) => {
     limit: req.query.pageSize || req.query.limit,
   });
 
-  const sortText = String(
-    req.query.sort || "createdAt:desc"
-  );
-
-  const [sortField, sortDirection] =
-    sortText.split(":");
+  const sortText = String(req.query.sort || "createdAt:desc");
+  const [sortField, sortDirection] = sortText.split(":");
 
   const sort = SORT_FIELDS.includes(sortField)
-    ? {
-      [sortField]:
-        sortDirection === "asc" ? 1 : -1,
-    }
+    ? { [sortField]: sortDirection === "asc" ? 1 : -1 }
     : { createdAt: -1 };
 
   const [cars, total] = await Promise.all([
@@ -653,15 +803,12 @@ export const listCars = wrap(async (req, res) => {
     Car.countDocuments(filter),
   ]);
 
-  const items = cars.map((car) =>
-    formatCar(car)
-  );
+  const items = cars.map((car) => formatCar(car));
 
   send(
     res,
     {
       items,
-
       pagination: {
         page,
         limit,
@@ -684,9 +831,17 @@ export const getCar = wrap(async (req, res) => {
   const tenant = tenantOnly(req);
 
   const financialAllowed = canViewFinancials(req);
-  const maintenance = financialAllowed ? await Expense.find({
-    ...tenant, carId: car._id, category: { $in: MAINTENANCE_CATEGORIES },
-  }).sort({ expenseDate: -1 }).limit(100).lean() : [];
+
+  const maintenance = financialAllowed
+    ? await Expense.find({
+        ...tenant,
+        carId: car._id,
+        category: { $in: MAINTENANCE_CATEGORIES },
+      })
+        .sort({ expenseDate: -1 })
+        .limit(100)
+        .lean()
+    : [];
 
   let financials = {
     bookings: [],
@@ -695,13 +850,11 @@ export const getCar = wrap(async (req, res) => {
     totalIncome: 0,
     totalExpenses: 0,
     netCashFlow: 0,
+    earnedRentalIncome: 0,
   };
 
   if (financialAllowed) {
-    financials = await calculateCarFinancials(
-      req,
-      car._id
-    );
+    financials = await calculateCarFinancials(req, car._id);
   } else {
     financials.bookings = await Booking.find({
       ...tenant,
@@ -711,56 +864,40 @@ export const getCar = wrap(async (req, res) => {
       .limit(100)
       .lean();
 
-    financials.totalBookings =
-      financials.bookings.length;
+    financials.totalBookings = financials.bookings.length;
   }
 
   const formatted = formatCar(car, {
-    bookings: financials.bookings.map(
-      (booking) => ({
-        ...booking,
-        id: toId(booking._id),
-        total:
-          toNumber(
-            booking.totalAmount ??
-            booking.total ??
-            booking.grandTotal ??
-            0
-          ),
-      })
-    ),
+    bookings: financials.bookings.map((booking) => ({
+      ...booking,
+      id: toId(booking._id),
+      total: toNumber(
+        booking.totalAmount ?? booking.total ?? booking.grandTotal ?? 0
+      ),
+    })),
 
     expenses: financialAllowed
       ? financials.expenses.map((expense) => ({
-        ...expense,
-        id: toId(expense._id),
-      }))
+          ...expense,
+          id: toId(expense._id),
+        }))
       : [],
 
     maintenance,
 
     totalBookings: financials.totalBookings,
 
-    totalIncome: financialAllowed
-      ? financials.totalIncome
-      : 0,
-
-    totalExpenses: financialAllowed
-      ? financials.totalExpenses
-      : 0,
-
-    netCashFlow: financialAllowed
-      ? financials.netCashFlow
+    totalIncome: financialAllowed ? financials.totalIncome : 0,
+    totalExpenses: financialAllowed ? financials.totalExpenses : 0,
+    netCashFlow: financialAllowed ? financials.netCashFlow : 0,
+    earnedRentalIncome: financialAllowed
+      ? financials.earnedRentalIncome
       : 0,
 
     financialLocked: !financialAllowed,
   });
 
-  send(
-    res,
-    formatted,
-    "Car details loaded successfully."
-  );
+  send(res, formatted, "Car details loaded successfully.");
 });
 
 // ======================================================
@@ -769,37 +906,41 @@ export const getCar = wrap(async (req, res) => {
 // ======================================================
 
 export const createCar = wrap(async (req, res) => {
-  const data = pickCarData(req.body);
+  let data = pickCarData(req.body);
 
-  if (
-    !data.brand ||
-    !data.model ||
-    !data.numberPlate
-  ) {
-    throw fail(
-      "Brand, model and number plate are required.",
-      400
-    );
+  // Apply ownership validation + defaults
+  data = validateOwnershipData(data, true);
+
+  if (!data.brand || !data.model || !data.numberPlate) {
+    throw fail("Brand, model and number plate are required.", 400);
   }
 
   if (!data.name) {
     data.name = `${data.brand} ${data.model}`;
   }
 
-  await ensureUniquePlate(
-    req,
-    data.numberPlate
-  );
+  await ensureUniquePlate(req, data.numberPlate);
 
-  const requestedStatus = normalizeStatus(
-    req.body.status || "available"
-  );
+  const requestedStatus = normalizeStatus(req.body.status || "available");
 
   if (!MANUAL_STATUSES.includes(requestedStatus)) {
     throw fail(
       "New cars can only be Available, Under Repair or Out of Service.",
       400
     );
+  }
+
+  // Ensure defaults for ownership
+  if (!data.ownershipType) {
+    data.ownershipType = "business_owned";
+  }
+
+  if (!data.carOwner) {
+    data.carOwner = { name: "", mobile: "", address: "" };
+  }
+
+  if (!data.commissionSettings) {
+    data.commissionSettings = { businessPercentage: 25 };
   }
 
   const car = await Car.create({
@@ -810,12 +951,7 @@ export const createCar = wrap(async (req, res) => {
     createdBy: req.tenant.userId,
   });
 
-  send(
-    res,
-    formatCar(car),
-    "Car created successfully.",
-    201
-  );
+  send(res, formatCar(car), "Car created successfully.", 201);
 });
 
 // ======================================================
@@ -826,45 +962,87 @@ export const createCar = wrap(async (req, res) => {
 export const updateCar = wrap(async (req, res) => {
   const car = await getCarOrFail(req);
 
-  const data = pickCarData(req.body);
+  let data = pickCarData(req.body);
 
   if (
     !Object.keys(data).length &&
     req.body.status === undefined
   ) {
-    throw fail(
-      "Please provide car information to update.",
-      400
+    throw fail("Please provide car information to update.", 400);
+  }
+
+  // Merge current ownership with incoming data for validation
+  const mergedForValidation = {
+    ownershipType: data.ownershipType ?? car.ownershipType,
+    carOwner: data.carOwner
+      ? { ...car.carOwner?.toObject?.() || car.carOwner, ...data.carOwner }
+      : car.carOwner,
+    commissionSettings: data.commissionSettings
+      ? {
+          ...car.commissionSettings?.toObject?.() || car.commissionSettings,
+          ...data.commissionSettings,
+        }
+      : car.commissionSettings,
+  };
+
+  // Validate the final state
+  validateOwnershipData(
+    {
+      ownershipType: mergedForValidation.ownershipType,
+      carOwner: mergedForValidation.carOwner,
+      commissionSettings: mergedForValidation.commissionSettings,
+    },
+    false
+  );
+
+  // Apply the cleaned values back
+  if (data.ownershipType !== undefined) {
+    data.ownershipType = normalizeOwnershipType(data.ownershipType);
+  }
+  if (data.carOwner !== undefined) {
+    data.carOwner = normalizeCarOwner(data.carOwner);
+  }
+  if (data.commissionSettings !== undefined) {
+    data.commissionSettings = normalizeCommissionSettings(
+      data.commissionSettings
     );
   }
 
-  await ensureUniquePlate(
-    req,
-    data.numberPlate,
-    car._id
-  );
+  // When changing to business_owned, force-clear owner data
+  if (data.ownershipType === "business_owned") {
+    data.carOwner = { name: "", mobile: "", address: "" };
+    data.commissionSettings = { businessPercentage: 25 };
+  }
+
+  await ensureUniquePlate(req, data.numberPlate, car._id);
 
   if (req.body.status !== undefined) {
     throw fail("Use the car status endpoint to change status.", 400);
   }
-  if (data.statusReason !== undefined || data.expectedRepairCompletionDate !== undefined) {
-    throw fail("Use the car status endpoint to update repair details.", 400);
+
+  if (
+    data.statusReason !== undefined ||
+    data.expectedRepairCompletionDate !== undefined
+  ) {
+    throw fail(
+      "Use the car status endpoint to update repair details.",
+      400
+    );
   }
+
   if (data.odometer !== undefined && data.odometer < car.odometer) {
-    throw fail("Odometer cannot be reduced through ordinary car editing.", 400);
+    throw fail(
+      "Odometer cannot be reduced through ordinary car editing.",
+      400
+    );
   }
 
   Object.assign(car, data);
-
   car.updatedBy = req.tenant.userId;
 
   await car.save();
 
-  send(
-    res,
-    formatCar(car),
-    "Car updated successfully."
-  );
+  send(res, formatCar(car), "Car updated successfully.");
 });
 
 // ======================================================
@@ -877,18 +1055,16 @@ export const deleteCar = wrap(async (req, res) => {
 
   const tenant = tenantOnly(req);
 
-  const [booking, expense] =
-    await Promise.all([
-      Booking.exists({
-        ...tenant,
-        carId: car._id,
-      }),
-
-      Expense.exists({
-        ...tenant,
-        carId: car._id,
-      }),
-    ]);
+  const [booking, expense] = await Promise.all([
+    Booking.exists({
+      ...tenant,
+      carId: car._id,
+    }),
+    Expense.exists({
+      ...tenant,
+      carId: car._id,
+    }),
+  ]);
 
   if (booking || expense) {
     throw fail(
@@ -897,21 +1073,14 @@ export const deleteCar = wrap(async (req, res) => {
     );
   }
 
-  await Car.deleteOne(
-    carFilter(req, car._id)
-  );
+  await Car.deleteOne(carFilter(req, car._id));
 
-  send(
-    res,
-    { id: toId(car._id) },
-    "Car deleted successfully."
-  );
+  send(res, { id: toId(car._id) }, "Car deleted successfully.");
 });
 
 // ======================================================
 // 6. UPLOAD CAR IMAGES
 // POST /api/v1/cars/:id/images
-// Multipart field: images
 // ======================================================
 
 export const uploadCarImages = wrap(async (req, res) => {
@@ -920,31 +1089,20 @@ export const uploadCarImages = wrap(async (req, res) => {
   const files = req.files || [];
 
   if (!Array.isArray(files) || !files.length) {
-    throw fail(
-      "Please select car images.",
-      400
-    );
+    throw fail("Please select car images.", 400);
   }
 
   if (
     files.length > MAX_IMAGES ||
     car.images.length + files.length > MAX_IMAGES
   ) {
-    throw fail(
-      "A car can have a maximum of 5 images.",
-      400
-    );
+    throw fail("A car can have a maximum of 5 images.", 400);
   }
 
   const uploadedImages = [];
 
   for (const file of files) {
-    const url = await uploadFile(
-      file,
-      req,
-      "cars"
-    );
-
+    const url = await uploadFile(file, req, "cars");
     uploadedImages.push(url);
   }
 
@@ -952,10 +1110,7 @@ export const uploadCarImages = wrap(async (req, res) => {
     {
       ...carFilter(req, car._id),
       $expr: {
-        $lte: [
-          { $size: "$images" },
-          MAX_IMAGES - uploadedImages.length,
-        ],
+        $lte: [{ $size: "$images" }, MAX_IMAGES - uploadedImages.length],
       },
     },
     {
@@ -972,10 +1127,7 @@ export const uploadCarImages = wrap(async (req, res) => {
   );
 
   if (!updated) {
-    throw fail(
-      "Car images changed during upload. Please retry.",
-      409
-    );
+    throw fail("Car images changed during upload. Please retry.", 409);
   }
 
   send(
@@ -992,7 +1144,6 @@ export const uploadCarImages = wrap(async (req, res) => {
 // ======================================================
 // 7. REMOVE CAR IMAGE
 // DELETE /api/v1/cars/:id/images
-// Body: { url: "..." }
 // ======================================================
 
 export const removeCarImage = wrap(async (req, res) => {
@@ -1000,14 +1151,8 @@ export const removeCarImage = wrap(async (req, res) => {
 
   const url = req.body?.url;
 
-  if (
-    typeof url !== "string" ||
-    !car.images.includes(url)
-  ) {
-    throw fail(
-      "Image does not belong to this car.",
-      400
-    );
+  if (typeof url !== "string" || !car.images.includes(url)) {
+    throw fail("Image does not belong to this car.", 400);
   }
 
   const updated = await Car.findOneAndUpdate(
@@ -1023,68 +1168,47 @@ export const removeCarImage = wrap(async (req, res) => {
     }
   );
 
-  send(
-    res,
-    formatCar(updated),
-    "Car image removed successfully."
-  );
+  send(res, formatCar(updated), "Car image removed successfully.");
 });
 
 // ======================================================
 // 8. UPLOAD CAR DOCUMENT
 // POST /api/v1/cars/:id/documents
-// Multipart field: file
-// Body: type = registration | insurance | token
 // ======================================================
 
-export const uploadCarDocument = wrap(
-  async (req, res) => {
-    const car = await getCarOrFail(req);
+export const uploadCarDocument = wrap(async (req, res) => {
+  const car = await getCarOrFail(req);
 
-    const type = String(
-      req.body?.type || ""
-    ).toLowerCase();
+  const type = String(req.body?.type || "").toLowerCase();
 
-    const documentFields = {
-      registration: "registrationDocument",
-      insurance: "insuranceDocument",
-      token: "tokenTaxDocument",
-    };
+  const documentFields = {
+    registration: "registrationDocument",
+    insurance: "insuranceDocument",
+    token: "tokenTaxDocument",
+  };
 
-    const field = documentFields[type];
+  const field = documentFields[type];
 
-    if (!field) {
-      throw fail(
-        "Document type must be registration, insurance or token.",
-        400
-      );
-    }
-
-    if (!req.file) {
-      throw fail(
-        "Please select a document.",
-        400
-      );
-    }
-
-    const url = await uploadFile(
-      req.file,
-      req,
-      "car-documents"
-    );
-
-    car[field] = url;
-    car.updatedBy = req.tenant.userId;
-
-    await car.save();
-
-    send(
-      res,
-      formatCar(car),
-      "Car document uploaded successfully."
+  if (!field) {
+    throw fail(
+      "Document type must be registration, insurance or token.",
+      400
     );
   }
-);
+
+  if (!req.file) {
+    throw fail("Please select a document.", 400);
+  }
+
+  const url = await uploadFile(req.file, req, "car-documents");
+
+  car[field] = url;
+  car.updatedBy = req.tenant.userId;
+
+  await car.save();
+
+  send(res, formatCar(car), "Car document uploaded successfully.");
+});
 
 // ======================================================
 // 9. UPDATE CAR STATUS
@@ -1094,21 +1218,41 @@ export const uploadCarDocument = wrap(
 export const setCarStatus = wrap(async (req, res) => {
   const car = await getCarOrFail(req);
   const status = normalizeStatus(req.body.status);
-  if (!MANUAL_STATUSES.includes(status)) throw fail("Invalid manual car status.", 400);
-  if (car.status === "booked" || car.status === "on_rent" || await hasActiveBooking(req, car._id)) {
-    throw fail("Manage existing reservations or rental before changing car status.", 409);
+
+  if (!MANUAL_STATUSES.includes(status)) {
+    throw fail("Invalid manual car status.", 400);
   }
+
+  if (
+    car.status === "booked" ||
+    car.status === "on_rent" ||
+    (await hasActiveBooking(req, car._id))
+  ) {
+    throw fail(
+      "Manage existing reservations or rental before changing car status.",
+      409
+    );
+  }
+
   const reason = String(req.body.statusReason ?? "").trim();
+
   if (status !== "available" && reason.length < 3) {
-    throw fail("Please provide a reason for making this car unavailable.", 400);
+    throw fail(
+      "Please provide a reason for making this car unavailable.",
+      400
+    );
   }
+
   car.status = status;
   car.statusReason = status === "available" ? "" : reason;
-  car.expectedRepairCompletionDate = status === "maintenance"
-    ? (req.body.expectedRepairCompletionDate || null)
-    : null;
+  car.expectedRepairCompletionDate =
+    status === "maintenance"
+      ? req.body.expectedRepairCompletionDate || null
+      : null;
   car.updatedBy = req.tenant.userId;
+
   await car.save();
+
   send(res, formatCar(car), "Car status updated successfully.");
 });
 
@@ -1119,26 +1263,26 @@ export const setCarStatus = wrap(async (req, res) => {
 
 export const getCarHistory = wrap(async (req, res) => {
   const car = await getCarOrFail(req);
-
   const tenant = tenantOnly(req);
 
-  const [bookings, maintenance] =
-    await Promise.all([
-      Booking.find({
-        ...tenant,
-        carId: car._id,
-      })
-        .sort({ pickupDate: -1 })
-        .limit(100)
-        .lean(),
+  const [bookings, maintenance] = await Promise.all([
+    Booking.find({
+      ...tenant,
+      carId: car._id,
+    })
+      .sort({ pickupDate: -1 })
+      .limit(100)
+      .lean(),
 
-      Expense.find({
-        ...tenant, carId: car._id, category: { $in: MAINTENANCE_CATEGORIES },
-      })
-        .sort({ expenseDate: -1 })
-        .limit(100)
-        .lean(),
-    ]);
+    Expense.find({
+      ...tenant,
+      carId: car._id,
+      category: { $in: MAINTENANCE_CATEGORIES },
+    })
+      .sort({ expenseDate: -1 })
+      .limit(100)
+      .lean(),
+  ]);
 
   send(
     res,
@@ -1153,14 +1297,12 @@ export const getCarHistory = wrap(async (req, res) => {
 
 // ======================================================
 // 11. CAR REMINDERS
-// GET /api/v1/cars/reminders?days=30
 // ======================================================
 
 const DEFAULT_REMINDER_DAYS_BEFORE = 7;
 const DEFAULT_REMINDER_WINDOW_DAYS = 30;
 const MAX_REMINDER_DAYS = 365;
 
-// Odometer-based reminders are measured in kilometres, not days.
 const ODOMETER_DUE_SOON_KM = 500;
 const ODOMETER_UPCOMING_KM = 1500;
 
@@ -1220,9 +1362,12 @@ const REMINDER_ODOMETER_RULES = [
 ];
 
 const CATEGORY_RANK = { overdue: 0, due_soon: 1, upcoming: 2 };
-const CATEGORY_PRIORITY = { overdue: "high", due_soon: "medium", upcoming: "low" };
+const CATEGORY_PRIORITY = {
+  overdue: "high",
+  due_soon: "medium",
+  upcoming: "low",
+};
 
-// Legacy `status` values used by the existing frontend.
 const LEGACY_REMINDER_STATUS = {
   overdue: "overdue",
   due_soon: "urgent",
@@ -1241,12 +1386,9 @@ const CAR_REMINDER_FIELDS = [
   ...REMINDER_ODOMETER_RULES.map((rule) => rule.field),
 ].join(" ");
 
-// Returns an integer 0..365, or null when the value is missing/invalid.
 const normalizeReminderDays = (value) => {
   if (value === undefined || value === null || value === "") return null;
-
   const number = Number(value);
-
   return Number.isInteger(number) &&
     number >= 0 &&
     number <= MAX_REMINDER_DAYS
@@ -1254,18 +1396,14 @@ const normalizeReminderDays = (value) => {
     : null;
 };
 
-// Returns a finite number, or null when the value is missing/invalid.
 const toFiniteOrNull = (value) => {
   if (value === undefined || value === null || value === "") return null;
-
   const number = Number(value);
-
   return Number.isFinite(number) ? number : null;
 };
 
 const resolveReminderDaysBefore = async (req, explicitValue) => {
   const explicit = normalizeReminderDays(explicitValue);
-
   if (explicit !== null) return explicit;
 
   try {
@@ -1274,7 +1412,6 @@ const resolveReminderDaysBefore = async (req, explicitValue) => {
       .lean();
 
     const stored = normalizeReminderDays(setting?.reminderDaysBefore);
-
     if (stored !== null) return stored;
   } catch (error) {
     console.warn(
@@ -1292,7 +1429,8 @@ const categorizeReminder = (remaining, dueSoonLimit) => {
   return "upcoming";
 };
 
-const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+const plural = (count, word) =>
+  `${count} ${word}${count === 1 ? "" : "s"}`;
 
 const buildDateReminderMessage = (rule, carLabel, daysRemaining) => {
   const abs = Math.abs(daysRemaining);
@@ -1301,22 +1439,18 @@ const buildDateReminderMessage = (rule, carLabel, daysRemaining) => {
     if (daysRemaining < 0) {
       return `${rule.subject} for ${carLabel} expired ${plural(abs, "day")} ago.`;
     }
-
     if (daysRemaining === 0) {
       return `${rule.subject} for ${carLabel} expires today.`;
     }
-
     return `${rule.subject} for ${carLabel} expires in ${plural(abs, "day")}.`;
   }
 
   if (daysRemaining < 0) {
     return `${rule.subject} for ${carLabel} is overdue by ${plural(abs, "day")}.`;
   }
-
   if (daysRemaining === 0) {
     return `${rule.subject} for ${carLabel} is due today.`;
   }
-
   return `${rule.subject} for ${carLabel} is due in ${plural(abs, "day")}.`;
 };
 
@@ -1332,38 +1466,12 @@ const buildOdometerReminderMessage = (
   if (remainingKm < 0) {
     return `${rule.subject} for ${carLabel} is overdue by ${abs} km (due at ${target} km).`;
   }
-
   if (remainingKm === 0) {
     return `${rule.subject} for ${carLabel} is due now (${target} km reached).`;
   }
-
   return `${rule.subject} for ${carLabel} is due at ${target} km (${abs} km remaining).`;
 };
 
-/**
- * Collect car reminders as plain data (no `res`), so it can be reused by
- * the cars endpoint and by dashboardController.js (centralized GET /reminders).
- *
- * Tenant isolation and employee data-scope come from scope(req, "Car").
- *
- * @param {import("express").Request} req
- *   Must already have passed authenticate + tenantMiddleware.
- * @param {number} [daysBefore]
- *   "Due soon" threshold in days. When omitted or invalid, the business
- *   Setting.reminderDaysBefore is used, falling back to 7.
- * @param {object} [options]
- * @param {number}  [options.windowDays]      Date look-ahead horizon in days
- *   (0..365). Default: max(30, daysBefore). Overdue items are always included.
- * @param {boolean} [options.includeOdometer] Include odometer-based reminders.
- *   Default: true.
- * @param {Date}    [options.now]             Override "now" (testing).
- *
- * @returns {Promise<{
- *   items: object[], total: number,
- *   counts: { overdue: number, due_soon: number, upcoming: number },
- *   from: Date, until: Date, daysBefore: number, windowDays: number
- * }>}
- */
 export async function collectCarReminders(req, daysBefore, options = {}) {
   const opts = options && typeof options === "object" ? options : {};
 
@@ -1391,7 +1499,8 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
   for (const car of cars) {
     const carId = toId(car._id);
     const plate = car.numberPlate || "";
-    const carName = car.name || [car.brand, car.model].filter(Boolean).join(" ");
+    const carName =
+      car.name || [car.brand, car.model].filter(Boolean).join(" ");
     const carLabel = plate ? `${carName} (${plate})` : carName;
 
     const carDetails = {
@@ -1404,14 +1513,11 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
       image: Array.isArray(car.images) ? car.images[0] || "" : "",
     };
 
-    // ---------- Date-based reminders ----------
     for (const rule of REMINDER_DATE_RULES) {
       const raw = car[rule.field];
-
       if (!raw) continue;
 
       const dueDate = new Date(raw);
-
       if (Number.isNaN(dueDate.getTime())) continue;
       if (dueDate > until) continue;
 
@@ -1430,8 +1536,6 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
         dueDate,
         daysRemaining,
         status: LEGACY_REMINDER_STATUS[category],
-
-        // Additive fields
         kind: "date",
         category,
         priority: CATEGORY_PRIORITY[category],
@@ -1443,21 +1547,16 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
       });
     }
 
-    // ---------- Odometer-based reminders ----------
     if (!includeOdometer) continue;
 
     const currentOdometer = toFiniteOrNull(car.odometer);
-
     if (currentOdometer === null || currentOdometer < 0) continue;
 
     for (const rule of REMINDER_ODOMETER_RULES) {
       const dueOdometer = toFiniteOrNull(car[rule.field]);
-
-      // 0 / null / invalid means "not set".
       if (dueOdometer === null || dueOdometer <= 0) continue;
 
       const remainingKm = dueOdometer - currentOdometer;
-
       if (remainingKm > ODOMETER_UPCOMING_KM) continue;
 
       const category = categorizeReminder(remainingKm, ODOMETER_DUE_SOON_KM);
@@ -1472,8 +1571,6 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
         dueDate: null,
         daysRemaining: null,
         status: LEGACY_REMINDER_STATUS[category],
-
-        // Additive fields
         kind: "odometer",
         category,
         priority: CATEGORY_PRIORITY[category],
@@ -1491,27 +1588,21 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
     }
   }
 
-  // Overdue -> due soon -> upcoming. Within a group: date reminders by due
-  // date, then odometer reminders by remaining km. Id is the stable tie-break.
   items.sort((a, b) => {
     if (CATEGORY_RANK[a.category] !== CATEGORY_RANK[b.category]) {
       return CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category];
     }
-
     if (a.kind !== b.kind) return a.kind === "date" ? -1 : 1;
-
     if (a.kind === "date") {
       const diff = a.dueDate.getTime() - b.dueDate.getTime();
       if (diff !== 0) return diff;
     } else if (a.remainingKm !== b.remainingKm) {
       return a.remainingKm - b.remainingKm;
     }
-
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
   const counts = { overdue: 0, due_soon: 0, upcoming: 0 };
-
   for (const item of items) counts[item.category] += 1;
 
   return {
@@ -1526,23 +1617,12 @@ export async function collectCarReminders(req, daysBefore, options = {}) {
 }
 
 export const getCarReminders = wrap(async (req, res) => {
-  const days = Number(
-    req.query.days ?? 30
-  );
+  const days = Number(req.query.days ?? 30);
 
-  if (
-    !Number.isInteger(days) ||
-    days < 0 ||
-    days > 365
-  ) {
-    throw fail(
-      "Days must be between 0 and 365.",
-      400
-    );
+  if (!Number.isInteger(days) || days < 0 || days > 365) {
+    throw fail("Days must be between 0 and 365.", 400);
   }
 
-  // Odometer reminders have no due date, so they are opt-in on this
-  // endpoint to keep the original response items unchanged by default.
   const includeOdometer =
     String(req.query.includeOdometer ?? "").toLowerCase() === "true";
 
@@ -1570,136 +1650,111 @@ export const getCarReminders = wrap(async (req, res) => {
 // GET /api/v1/cars/:id/financials
 // ======================================================
 
-export const getCarFinancials = wrap(
-  async (req, res) => {
-    const car = await getCarOrFail(req);
+export const getCarFinancials = wrap(async (req, res) => {
+  const car = await getCarOrFail(req);
 
-    if (!canViewFinancials(req)) {
-      throw fail(
-        "You do not have permission to view car financials.",
-        403
-      );
-    }
-
-    const financials =
-      await calculateCarFinancials(
-        req,
-        car._id
-      );
-
-    send(
-      res,
-      {
-        carId: toId(car._id),
-        carName: car.name,
-        plate: car.numberPlate,
-
-        totalBookings: financials.totalBookings,
-
-        totalIncome: financials.totalIncome,
-
-        totalReceived: financials.totalReceived,
-
-        totalExpenses: financials.totalExpenses,
-
-        netCashFlow: financials.netCashFlow,
-
-        paymentCount: financials.paymentCount,
-
-        expenseCount: financials.expenseCount,
-      },
-      "Car financial summary loaded successfully."
-    );
+  if (!canViewFinancials(req)) {
+    throw fail("You do not have permission to view car financials.", 403);
   }
-);
+
+  const financials = await calculateCarFinancials(req, car._id);
+
+  const ownershipType = car.ownershipType || "business_owned";
+  const businessPercentage = toNumber(
+    car.commissionSettings?.businessPercentage ?? 25
+  );
+
+  send(
+    res,
+    {
+      carId: toId(car._id),
+      carName: car.name,
+      plate: car.numberPlate,
+
+      ownershipType,
+      isCommission: ownershipType === "commission",
+      businessPercentage,
+      ownerPercentage:
+        ownershipType === "commission"
+          ? roundMoney(100 - businessPercentage)
+          : 0,
+
+      totalBookings: financials.totalBookings,
+      totalIncome: financials.totalIncome,
+      totalReceived: financials.totalReceived,
+      earnedRentalIncome: financials.earnedRentalIncome,
+      totalExpenses: financials.totalExpenses,
+      netCashFlow: financials.netCashFlow,
+
+      paymentCount: financials.paymentCount,
+      expenseCount: financials.expenseCount,
+    },
+    "Car financial summary loaded successfully."
+  );
+});
 
 // ======================================================
 // 13. CHECK CAR AVAILABILITY
 // GET /api/v1/cars/:id/availability
 // ======================================================
 
-export const checkCarAvailability = wrap(
-  async (req, res) => {
-    const car = await getCarOrFail(req);
+export const checkCarAvailability = wrap(async (req, res) => {
+  const car = await getCarOrFail(req);
 
-    const {
-      pickupDate,
-      returnDate,
-      excludeBookingId,
-    } = req.query;
+  const { pickupDate, returnDate, excludeBookingId } = req.query;
 
-    if (!pickupDate || !returnDate) {
-      throw fail(
-        "Pickup and return dates are required.",
-        400
-      );
-    }
-
-    const start = new Date(pickupDate);
-    const end = new Date(returnDate);
-
-    if (
-      Number.isNaN(start.getTime()) ||
-      Number.isNaN(end.getTime()) ||
-      end <= start
-    ) {
-      throw fail(
-        "Invalid pickup or return dates.",
-        400
-      );
-    }
-
-    const filter = {
-      ...tenantOnly(req),
-      carId: car._id,
-      status: {
-        $in: ["reserved", "on_rent"],
-      },
-      pickupDate: { $lt: end },
-      returnDate: { $gt: start },
-    };
-
-    if (excludeBookingId) {
-      validateId(
-        excludeBookingId,
-        "Booking"
-      );
-
-      filter._id = {
-        $ne: excludeBookingId,
-      };
-    }
-
-    const overlap = await Booking.exists(
-      filter
-    );
-
-    const blocked = [
-      "maintenance",
-      "out_of_service",
-    ].includes(car.status);
-
-    const available = !blocked && !overlap;
-
-    send(
-      res,
-      {
-        carId: toId(car._id),
-        available,
-        pickupDate: start,
-        returnDate: end,
-        reason: blocked
-          ? "Car is unavailable due to its status."
-          : overlap
-            ? "Car is already booked for these dates."
-            : null,
-      },
-      available
-        ? "Car is available."
-        : "Car is not available."
-    );
+  if (!pickupDate || !returnDate) {
+    throw fail("Pickup and return dates are required.", 400);
   }
-);
+
+  const start = new Date(pickupDate);
+  const end = new Date(returnDate);
+
+  if (
+    Number.isNaN(start.getTime()) ||
+    Number.isNaN(end.getTime()) ||
+    end <= start
+  ) {
+    throw fail("Invalid pickup or return dates.", 400);
+  }
+
+  const filter = {
+    ...tenantOnly(req),
+    carId: car._id,
+    status: {
+      $in: ["reserved", "on_rent"],
+    },
+    pickupDate: { $lt: end },
+    returnDate: { $gt: start },
+  };
+
+  if (excludeBookingId) {
+    validateId(excludeBookingId, "Booking");
+    filter._id = { $ne: excludeBookingId };
+  }
+
+  const overlap = await Booking.exists(filter);
+
+  const blocked = ["maintenance", "out_of_service"].includes(car.status);
+
+  const available = !blocked && !overlap;
+
+  send(
+    res,
+    {
+      carId: toId(car._id),
+      available,
+      pickupDate: start,
+      returnDate: end,
+      reason: blocked
+        ? "Car is unavailable due to its status."
+        : overlap
+          ? "Car is already booked for these dates."
+          : null,
+    },
+    available ? "Car is available." : "Car is not available."
+  );
+});
 
 // ======================================================
 // 14. CAR STATISTICS
@@ -1707,10 +1762,8 @@ export const checkCarAvailability = wrap(
 // ======================================================
 
 export const getCarStats = wrap(async (req, res) => {
-  const cars = await Car.find(
-    scope(req, "Car")
-  )
-    .select("status")
+  const cars = await Car.find(scope(req, "Car"))
+    .select("status ownershipType")
     .lean();
 
   const counts = {
@@ -1721,14 +1774,17 @@ export const getCarStats = wrap(async (req, res) => {
     out_of_service: 0,
   };
 
+  let businessOwned = 0;
+  let commission = 0;
+
   for (const car of cars) {
-    if (
-      Object.prototype.hasOwnProperty.call(
-        counts,
-        car.status
-      )
-    ) {
+    if (Object.prototype.hasOwnProperty.call(counts, car.status)) {
       counts[car.status] += 1;
+    }
+    if (car.ownershipType === "commission") {
+      commission += 1;
+    } else {
+      businessOwned += 1;
     }
   }
 
@@ -1743,42 +1799,127 @@ export const getCarStats = wrap(async (req, res) => {
       bookedCars: counts.booked,
       onRentCars: counts.on_rent,
       underRepairCars: counts.maintenance,
+      businessOwnedCars: businessOwned,
+      commissionCars: commission,
     },
     "Car statistics loaded successfully."
   );
 });
 
-const MAINTENANCE_CATEGORIES = ["repair", "service", "oil_change", "tyres", "brakes", "inspection"];
-const SERVICE_LABELS = { "Service": "service", "Oil Change": "oil_change", "Repair": "repair", "Tyres": "tyres", "Brakes": "brakes", "Inspection": "inspection" };
+// ======================================================
+// MAINTENANCE HELPERS
+// ======================================================
+
+const MAINTENANCE_CATEGORIES = [
+  "repair",
+  "service",
+  "oil_change",
+  "tyres",
+  "brakes",
+  "inspection",
+];
+
+const SERVICE_LABELS = {
+  Service: "service",
+  "Oil Change": "oil_change",
+  Repair: "repair",
+  Tyres: "tyres",
+  Brakes: "brakes",
+  Inspection: "inspection",
+};
 
 export const addCarServiceRecord = wrap(async (req, res) => {
   const car = await getCarOrFail(req);
-  if (!canViewFinancials(req)) throw fail("You do not have permission to record expenses.", 403);
-  const { category, date, details, amount, method, supplier, odometer, nextDue } = req.body;
-  const type = SERVICE_LABELS[category] || String(category || "").toLowerCase();
-  if (!MAINTENANCE_CATEGORIES.includes(type)) throw fail("Invalid maintenance category.", 400);
-  if (!String(details || "").trim()) throw fail("Service details are required.", 400);
+
+  if (!canViewFinancials(req)) {
+    throw fail("You do not have permission to record expenses.", 403);
+  }
+
+  const {
+    category,
+    date,
+    details,
+    amount,
+    method,
+    supplier,
+    odometer,
+    nextDue,
+  } = req.body;
+
+  const type =
+    SERVICE_LABELS[category] || String(category || "").toLowerCase();
+
+  if (!MAINTENANCE_CATEGORIES.includes(type)) {
+    throw fail("Invalid maintenance category.", 400);
+  }
+
+  if (!String(details || "").trim()) {
+    throw fail("Service details are required.", 400);
+  }
+
   const cost = Number(amount);
-  if (!Number.isFinite(cost) || cost < 0) throw fail("Invalid maintenance amount.", 400);
+  if (!Number.isFinite(cost) || cost < 0) {
+    throw fail("Invalid maintenance amount.", 400);
+  }
+
   const serviceDate = new Date(date);
-  if (!date || Number.isNaN(serviceDate.getTime())) throw fail("Invalid service date.", 400);
-  const km = odometer === undefined || odometer === "" ? null : Number(odometer);
-  if (km !== null && (!Number.isFinite(km) || km < car.odometer)) throw fail("Service odometer must not be below the current car odometer.", 400);
+  if (!date || Number.isNaN(serviceDate.getTime())) {
+    throw fail("Invalid service date.", 400);
+  }
+
+  const km =
+    odometer === undefined || odometer === "" ? null : Number(odometer);
+
+  if (km !== null && (!Number.isFinite(km) || km < car.odometer)) {
+    throw fail(
+      "Service odometer must not be below the current car odometer.",
+      400
+    );
+  }
+
   const nextDate = nextDue ? new Date(nextDue) : null;
-  if (nextDate && Number.isNaN(nextDate.getTime())) throw fail("Invalid next service date.", 400);
-  const allowedMethods = ["cash", "bank", "jazzcash", "easypaisa", "card", "other"];
+  if (nextDate && Number.isNaN(nextDate.getTime())) {
+    throw fail("Invalid next service date.", 400);
+  }
+
+  const allowedMethods = [
+    "cash",
+    "bank",
+    "jazzcash",
+    "easypaisa",
+    "card",
+    "other",
+  ];
   const paymentMethod = String(method || "cash").toLowerCase();
-  if (!allowedMethods.includes(paymentMethod)) throw fail("Invalid payment method.", 400);
+
+  if (!allowedMethods.includes(paymentMethod)) {
+    throw fail("Invalid payment method.", 400);
+  }
+
   const expense = await Expense.create({
-    ...tenantOnly(req), carId: car._id, title: String(details).trim().slice(0, 200),
-    category: type, amount: cost, paymentMethod, expenseDate: serviceDate,
+    ...tenantOnly(req),
+    carId: car._id,
+    title: String(details).trim().slice(0, 200),
+    category: type,
+    amount: cost,
+    paymentMethod,
+    expenseDate: serviceDate,
     description: String(details).trim().slice(0, 1500),
-    ...(Expense.schema.path("paidTo") ? { paidTo: String(supplier || "").trim() } : {}),
-    ...(Expense.schema.path("workshopName") ? { workshopName: String(supplier || "").trim() } : {}),
-    ...(Expense.schema.path("odometer") && km !== null ? { odometer: km } : {}),
-    ...(Expense.schema.path("nextServiceDate") && nextDate ? { nextServiceDate: nextDate } : {}),
+    ...(Expense.schema.path("paidTo")
+      ? { paidTo: String(supplier || "").trim() }
+      : {}),
+    ...(Expense.schema.path("workshopName")
+      ? { workshopName: String(supplier || "").trim() }
+      : {}),
+    ...(Expense.schema.path("odometer") && km !== null
+      ? { odometer: km }
+      : {}),
+    ...(Expense.schema.path("nextServiceDate") && nextDate
+      ? { nextServiceDate: nextDate }
+      : {}),
     createdBy: req.tenant.userId,
   });
+
   if (km !== null || nextDate) {
     if (km !== null) car.odometer = km;
     if (nextDate && type === "service") car.nextServiceDate = nextDate;
@@ -1786,23 +1927,74 @@ export const addCarServiceRecord = wrap(async (req, res) => {
     car.updatedBy = req.tenant.userId;
     await car.save();
   }
-  send(res, { ...expense.toObject(), id: toId(expense._id), date: serviceDate, details, supplier, nextDue: nextDate }, "Maintenance expense recorded successfully.", 201);
+
+  send(
+    res,
+    {
+      ...expense.toObject(),
+      id: toId(expense._id),
+      date: serviceDate,
+      details,
+      supplier,
+      nextDue: nextDate,
+    },
+    "Maintenance expense recorded successfully.",
+    201
+  );
 });
 
 export const getCarServiceRecords = wrap(async (req, res) => {
   const car = await getCarOrFail(req);
-  if (!canViewFinancials(req)) throw fail("You do not have permission to view expenses.", 403);
-  const { page, limit } = paging({ ...req.query, limit: req.query.pageSize || req.query.limit });
-  const filter = { ...tenantOnly(req), carId: car._id, category: { $in: MAINTENANCE_CATEGORIES }, ...dateWindow(req.query, "expenseDate") };
+
+  if (!canViewFinancials(req)) {
+    throw fail("You do not have permission to view expenses.", 403);
+  }
+
+  const { page, limit } = paging({
+    ...req.query,
+    limit: req.query.pageSize || req.query.limit,
+  });
+
+  const filter = {
+    ...tenantOnly(req),
+    carId: car._id,
+    category: { $in: MAINTENANCE_CATEGORIES },
+    ...dateWindow(req.query, "expenseDate"),
+  };
+
   if (req.query.category) {
     const category = String(req.query.category).toLowerCase();
-    if (!MAINTENANCE_CATEGORIES.includes(category)) throw fail("Invalid maintenance category.", 400);
+    if (!MAINTENANCE_CATEGORIES.includes(category)) {
+      throw fail("Invalid maintenance category.", 400);
+    }
     filter.category = category;
   }
+
   const [records, total, totals] = await Promise.all([
-    Expense.find(filter).sort({ expenseDate: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+    Expense.find(filter)
+      .sort({ expenseDate: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
     Expense.countDocuments(filter),
-    Expense.aggregate([{ $match: filter }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
+    Expense.aggregate([
+      { $match: filter },
+      { $group: { _id: null, total: { $sum: "$amount" } } },
+    ]),
   ]);
-  send(res, { items: records.map(r => ({ ...r, id: toId(r._id) })), totalAmount: roundMoney(totals[0]?.total || 0), pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } }, "Car maintenance expenses loaded successfully.");
+
+  send(
+    res,
+    {
+      items: records.map((r) => ({ ...r, id: toId(r._id) })),
+      totalAmount: roundMoney(totals[0]?.total || 0),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
+      },
+    },
+    "Car maintenance expenses loaded successfully."
+  );
 });

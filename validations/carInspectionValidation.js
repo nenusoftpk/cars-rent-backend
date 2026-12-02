@@ -40,6 +40,24 @@ const amount = Joi.number()
   });
 
 // ======================================================
+// CHECKLIST ITEM
+// ======================================================
+
+const checklistItemSchema = Joi.object({
+  key: Joi.string().trim().required(),
+  label: Joi.string().trim().max(100).allow("").default(""),
+  status: Joi.string()
+    .valid("ok", "not_ok", "damaged", "missing")
+    .default("ok"),
+  notes: Joi.string().trim().max(300).allow("").default(""),
+}).unknown(false);
+
+const checklistSchema = Joi.array()
+  .items(checklistItemSchema)
+  .optional()
+  .default([]);
+
+// ======================================================
 // COMMON INSPECTION FIELDS (no photos – files come via Multer)
 // ======================================================
 
@@ -72,6 +90,25 @@ const inspectionFields = {
     .max(2000)
     .allow("")
     .default(""),
+
+  // Checklist (array of items or JSON string from FormData)
+  checklist: Joi.alternatives()
+    .try(
+      checklistSchema,
+      Joi.string().custom((value, helpers) => {
+        try {
+          const parsed = JSON.parse(value);
+          if (!Array.isArray(parsed)) {
+            return helpers.error("any.invalid");
+          }
+          return parsed;
+        } catch {
+          return helpers.error("any.invalid");
+        }
+      }, "JSON checklist parser")
+    )
+    .optional()
+    .default([]),
 };
 
 // ======================================================
