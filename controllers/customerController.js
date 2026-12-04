@@ -1524,6 +1524,12 @@ export const createCustomer = wrap(async (req, res) => {
 // ======================================================
 
 export const updateCustomer = wrap(async (req, res) => {
+  console.log(
+    "[BIOMETRIC CONFIG]",
+    process.env.BIOMETRIC_ENCRYPTION_KEY
+      ? "Encryption key configured"
+      : "ENCRYPTION KEY MISSING"
+  );
   const data = getEditableData(req.body);
 
   if (req.tenant?.role === "employee" && data.openingBalance !== undefined) {
