@@ -36,12 +36,9 @@ const EDITABLE_FIELDS = [
   "email",
   "gender",
   "type",
-
-  // Customer personal information
   "fatherName",
   "currentAddress",
   "permanentAddress",
-
   "city",
   "cnic",
   "licenseNumber",
