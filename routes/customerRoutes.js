@@ -20,6 +20,7 @@ import {
   updateCustomer,
   getCustomerBookings,
   getCustomerPayments,
+  removeFingerprint,
 } from "../controllers/customerController.js";
 
 import {
@@ -97,6 +98,14 @@ router.delete(
   checkPermission("customers.delete"),
   validate(idParamSchema, "params"),
   deleteCustomer
+);
+
+// Remove a SAVED fingerprint.  ?target=customer | guarantor1 | guarantor2
+router.delete(
+  "/:id/fingerprint",
+  checkPermission("customers.update"),
+  validate(idParamSchema, "params"),
+  removeFingerprint
 );
 
 router.get(

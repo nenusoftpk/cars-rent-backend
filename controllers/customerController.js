@@ -902,7 +902,7 @@ const requireCustomer = async (req) => {
   const customer = await Customer.findOne({
     _id: req.params.id,
     ...scope(req, "Customer"),
-  }).select("+biometric.thumbImage");
+  }).select(`+biometric.thumbImage ${GUARANTOR_BIOMETRIC_SELECT}`);
 
   if (!customer) {
     throw fail("Customer not found or access denied.", 404);
@@ -1688,6 +1688,11 @@ export const updateCustomer = wrap(async (req, res) => {
       throw fail("Customer not found or access denied.", 404);
     }
 
+    // Add this:
+    const refreshed = await Customer.findById(updated._id).select(
+      `+biometric.thumbImage ${GUARANTOR_BIOMETRIC_SELECT}`
+    );
+
     // DB succeeded → delete OLD images only
     if (oldPublicIdsToDelete.length) {
       await Promise.allSettled(
@@ -1729,6 +1734,41 @@ export const updateCustomer = wrap(async (req, res) => {
 // ======================================================
 // DELETE CUSTOMER (with image cleanup)
 // ======================================================
+
+// ======================================================
+// REMOVE A SAVED FINGERPRINT
+// DELETE /customers/:id/fingerprint?target=customer|guarantor1|guarantor2
+// Clears only the encrypted thumb image + scan date.
+// ======================================================
+export const removeFingerprint = wrap(async (req, res) => {
+  if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+    throw fail("Invalid customer ID.", 400);
+  }
+
+  if (!canEditSensitive(req)) {
+    throw fail("You do not have permission to change fingerprint data.", 403);
+  }
+
+  const target = String(req.query?.target || "customer");
+  let prefix;
+  if (target === "customer") prefix = "biometric";
+  else if (target === "guarantor1" || target === "guarantor2") {
+    prefix = `${target}.biometric`;
+  } else {
+    throw fail("Invalid fingerprint target.", 400);
+  }
+
+  const result = await Customer.updateOne(
+    { _id: req.params.id, ...scope(req, "Customer") },
+    { $set: { [`${prefix}.thumbImage`]: "", [`${prefix}.scannedAt`]: null } }
+  );
+
+  if (!result.matchedCount) {
+    throw fail("Customer not found or access denied.", 404);
+  }
+
+  send(res, { id: String(req.params.id), target }, "Fingerprint removed.");
+});
 
 export const deleteCustomer = wrap(async (req, res) => {
   if (!mongoose.isObjectIdOrHexString(req.params.id)) {
