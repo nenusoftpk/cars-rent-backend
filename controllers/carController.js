@@ -1030,12 +1030,12 @@ export const updateCar = wrap(async (req, res) => {
     );
   }
 
-  if (data.odometer !== undefined && data.odometer < car.odometer) {
-    throw fail(
-      "Odometer cannot be reduced through ordinary car editing.",
-      400
-    );
-  }
+  // if (data.odometer !== undefined && data.odometer < car.odometer) {
+  //   throw fail(
+  //     "Odometer cannot be reduced through ordinary car editing.",
+  //     400
+  //   );
+  // }
 
   Object.assign(car, data);
   car.updatedBy = req.tenant.userId;
